@@ -116,7 +116,7 @@ local SHOW_UI = (ARGS[1] ~= 'worker')
 MQCLEAR_EVERY_MS = 3600000   -- workers: /mqclear this often (0 = never); see the main loop
 -- VERSION vs BUILD_TAG.
 VERSION = '1.24'
-local BUILD_TAG = '1.24.0'  -- bump on every change; prints on startup
+local BUILD_TAG = '1.24.1'  -- bump on every change; prints on startup
 
 -- ONE PLACE FOR THE UI COLOURS.
 UI_SECTION = {
@@ -1156,7 +1156,6 @@ NV_SPLIT = {
     { role = 'Melee DPS',  item = 'Veiled Blade' },
     { role = 'Caster DPS', item = 'Veiled Eclipse' },
 }
-NIGHTVEIL_OPTS = '/CastType|Item/NoInterrupt'
 -- THE REZ CAST WAS THE ONLY CLICKY IN THIS FILE WITHOUT THIS, and it cost real time. On 2026-08-21
 -- Nityrc fired the token on Lunafeet at 15:01:08.175, E3 interrupted for healing four times over the
 -- next twelve seconds, the cast never completed, and Khulian took the baton at 15:01:22.9 - sixteen
@@ -7333,9 +7332,12 @@ pcall(function()
             log('\\ay[nv] %s is on cooldown (%s) - not clicking\\ax', e.item, nv_hms(before))
             return
         end
-        -- NOWCAST + QUEUECAST, same as the rez.
-        local sent   = at_cast(e.item .. NIGHTVEIL_OPTS)
-        local queued = at_queuecast(e.item .. NIGHTVEIL_OPTS)
+        -- /USEITEM, NOT E3 (1.24.1). The emblems are instant-cast bag items, so there is no cast for E3 to
+        -- manage or protect - the client fires them straight from the bag. Going through /nowcast cost an
+        -- E3 round trip, and the /queuecast fallback is the thing that once let emblems fire unbidden long
+        -- after the press. One plain client command, then the cooldown check below proves it went.
+        local sent = string.format('/useitem "%s"', e.item)
+        pcall(function() mq.cmd(sent) end)
         -- PROOF IT WENT OFF: the item's cooldown starts. Returns the moment it does, so a click that
         -- lands costs no more than before; 2.5s at most so a dropped one cannot stall the loop.
         mq.delay(2500, function() return nv_secs_at(i2) > 0 end)
@@ -7343,8 +7345,7 @@ pcall(function()
         if after > 0 then
             log('[nv] used %s (%s) - cooldown now %s', e.item, e.role, nv_hms(after))
         else
-            log('\\ay[nv] %s did not go off within 2.5s (%s)%s\\ax', e.item, tostring(sent or 'nothing sent'),
-                queued and ' - the queued cast will fire when E3 is free' or ' - click it again')
+            log('\\ay[nv] %s did not go off within 2.5s (%s) - click it again\\ax', e.item, sent)
         end
         nvLast = ''   -- force a fresh push so the button greys immediately
     end)
