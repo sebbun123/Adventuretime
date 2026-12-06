@@ -116,7 +116,7 @@ local SHOW_UI = (ARGS[1] ~= 'worker')
 MQCLEAR_EVERY_MS = 3600000   -- workers: /mqclear this often (0 = never); see the main loop
 -- VERSION vs BUILD_TAG.
 VERSION = '1.24'
-local BUILD_TAG = '1.24.2'  -- bump on every change; prints on startup
+local BUILD_TAG = '1.24.3'  -- bump on every change; prints on startup
 
 -- ONE PLACE FOR THE UI COLOURS.
 UI_SECTION = {
@@ -4604,6 +4604,7 @@ potWanted     = nil    -- set by /atshimmer and friends; the tick drinks, becaus
 pacAddWanted  = nil    -- set by /atpacify; the tick queues it
 cothSetWanted = nil    -- set by the CoTH buttons; the tick calls coth_set, because it broadcasts
 magicWanted   = nil    -- set by a Countermeasures button; the tick casts it
+magicWantedAll = nil    -- set by a Countermeasures 'All' button: a list of { key, nm }
 pacDelWanted  = nil    -- set by the placate 'x' button; the tick tells the group
 -- How long a fired rung stays assumed-spent before the client's own timers are believed again.
 DI_SPENT_CAP = 20000
@@ -10637,7 +10638,7 @@ MAGIC_CLICKS = {
     -- out with the burns (E3 fires it from [Burn]), but E3 fires it at whatever is targeted - the mob - and
     -- it was reported acting oddly. disc = ... : a discipline, fired by magic_click on the GROUP'S TANK.
     { key = 'arcane',     label = 'Arcane Reprisal', group = 'Arcane Reprisal', short = 'arcane',
-      disc = 'Arcane Reprisal' },
+      disc = 'Arcane Reprisal', all = true },
     -- INVIS AND INVIS-TO-UNDEAD, as AAs.
     { key = 'invisperf',  label = 'Invis', group = 'Invis', short = 'perfected',
       aa = 'Group Perfected Invisibility' },
@@ -10975,6 +10976,25 @@ function draw_magic_buttons()
             ui_row_reset()
             ImGui.SameLine()
             uiRowStarted = true
+            -- 'ALL', LIKE THE NIGHTVEIL ROWS (1.24.3), for entries marked all = true. Only the ready ones,
+            -- and not for a row of one ready button: that would be the same button twice.
+            do
+                local ready = {}
+                for _, b in ipairs(btns) do
+                    local age = math.floor((mq.gettime() - (b.st.updated or 0)) / 1000)
+                    local r   = b.st.secs or -1
+                    if r > 0 then r = math.max(0, r - age) end
+                    local running = b.st.up == 1 and math.max(0, (b.st.dsecs or 0) - age) > 0
+                    if b.e.all and r <= 0 and not running then ready[#ready + 1] = { key = b.e.key, nm = b.nm } end
+                end
+                if #ready > 1 then
+                    if ImGui.SmallButton(string.format('All##magall_%s', g)) then magicWantedAll = ready end
+                    if ui_tip_hover() then
+                        pcall(function() ImGui.SetTooltip(string.format('Fire %s on all %d ready', g, #ready)) end)
+                    end
+                    ImGui.SameLine()
+                end
+            end
             for bi, b in ipairs(btns) do
                 ui_row_item(ui_fit_w(b.nm .. ' 00:00', UI_BTN_W))
                 local age  = math.floor((mq.gettime() - (b.st.updated or 0)) / 1000)
@@ -19546,6 +19566,19 @@ while running do
             atphase('magic_click')
             if w.nm:lower() == myName:lower() then pcall(function() magic_click(w.key) end)
             else pcall(function() peer_cmdf(w.nm, '/at_magic %s', w.key) end) end
+        end
+        -- THE 'ALL' BUTTON: peers first, so they all go at once, and mine last - my own click waits to see
+        -- the cooldown start, and the others should not queue behind that.
+        if magicWantedAll then
+            local list = magicWantedAll
+            magicWantedAll = nil
+            atphase('magic_click_all')
+            local mine = nil
+            for _, w in ipairs(list) do
+                if w.nm:lower() == myName:lower() then mine = w
+                else pcall(function() peer_cmdf(w.nm, '/at_magic %s', w.key) end) end
+            end
+            if mine then pcall(function() magic_click(mine.key) end) end
         end
         if pacDelWanted then
             local id = pacDelWanted
