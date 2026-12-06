@@ -1,6 +1,6 @@
-# AdventureTime manifest - generated 2026-12-05 23:10
+# AdventureTime manifest - generated 2026-12-05 23:25
 # Do not hand-edit the hashes; re-run make-manifest.ps1 instead.
-build	1.24.1
-file	init.lua	d833bed9f8aea3fc570eabc9a6ed078faad8b6f96e93448882481752e7f2e5d8
+build	1.24.2
+file	init.lua	cffe52ddabadbcd608184c2ccdf15fcc12f8e15827bed7f96acc073997f67acf
 file	modules/burns.lua	ae40d5ba7149f15d37c989c730f5eb47f3c51f12940611de5993996a4a1488a0
 file	modules/coth.lua	749b9f75bbae477bba069a4476159fb98c3e8970af8059b0c95352d5a055c99d

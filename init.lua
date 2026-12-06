@@ -116,7 +116,7 @@ local SHOW_UI = (ARGS[1] ~= 'worker')
 MQCLEAR_EVERY_MS = 3600000   -- workers: /mqclear this often (0 = never); see the main loop
 -- VERSION vs BUILD_TAG.
 VERSION = '1.24'
-local BUILD_TAG = '1.24.1'  -- bump on every change; prints on startup
+local BUILD_TAG = '1.24.2'  -- bump on every change; prints on startup
 
 -- ONE PLACE FOR THE UI COLOURS.
 UI_SECTION = {
@@ -10633,6 +10633,11 @@ MAGIC_CLICKS = {
       name = 'Imbued Glyph: Echoes of the Ancient' },
     { key = 'echoancient',  label = 'Echoes of the Ancient', group = 'Echoes', short = 'ancient',
       spell = 'Echoes of the Ancient' },
+    -- ARCANE REPRISAL IS BACK (1.24.2), as a Countermeasures row rather than its own section. It was taken
+    -- out with the burns (E3 fires it from [Burn]), but E3 fires it at whatever is targeted - the mob - and
+    -- it was reported acting oddly. disc = ... : a discipline, fired by magic_click on the GROUP'S TANK.
+    { key = 'arcane',     label = 'Arcane Reprisal', group = 'Arcane Reprisal', short = 'arcane',
+      disc = 'Arcane Reprisal' },
     -- INVIS AND INVIS-TO-UNDEAD, as AAs.
     { key = 'invisperf',  label = 'Invis', group = 'Invis', short = 'perfected',
       aa = 'Group Perfected Invisibility' },
@@ -10651,8 +10656,110 @@ function magic_source(key)
     return nil
 end
 
+-- ===== DISCIPLINE ROWS (Arcane Reprisal) =====
+-- OWNED BY INDEX: Me.CombatAbility[name] answers where the disc sits in the list, not true/false (the
+-- note in have_thing). RUNNING is a buff on the caster, never the disc slot (1.23.4), so it is looked for
+-- by the disc's own name and then by the spells it triggers - the same reads ability_state uses.
+discTrigOf = {}
+function disc_click_state(name)
+    local idx = 0
+    pcall(function() idx = tonumber(mq.TLO.Me.CombatAbility(name)()) or 0 end)
+    if idx <= 0 then return 0, -1, 0, 0 end
+    local rdy = false
+    pcall(function() rdy = tlo_true(mq.TLO.Me.CombatAbilityReady(name)()) end)
+    local secs = 0
+    if not rdy then
+        pcall(function() secs = math.floor(tonumber(mq.TLO.Me.CombatAbilityTimer(name).TotalSeconds()) or 0) end)
+        if secs <= 0 then secs = 1 end      -- not ready but no timer: show cooling, never 'ready'
+    end
+    local left = 0
+    if not rdy then   -- a ready disc has not been fired, so nothing it grants can be running
+        local function buff_left(nm)
+            local v = 0
+            pcall(function()
+                v = math.max(tonumber(mq.TLO.Me.Buff(nm).Duration.TotalSeconds()) or 0,
+                             tonumber(mq.TLO.Me.Song(nm).Duration.TotalSeconds()) or 0)
+            end)
+            return v
+        end
+        left = buff_left(name)
+        if left <= 0 then
+            if not discTrigOf[name] then
+                local t = {}
+                for i = 1, 4 do
+                    local tn = ''
+                    pcall(function() tn = tostring(mq.TLO.Spell(name).Trigger(i).Name() or '') end)
+                    if tn ~= '' and tn ~= 'NULL' then t[#t + 1] = tn end
+                end
+                discTrigOf[name] = t
+            end
+            for _, tn in ipairs(discTrigOf[name]) do
+                left = buff_left(tn)
+                if left > 0 then break end
+            end
+        end
+    end
+    left = math.floor(left or 0)
+    return 1, secs, (left > 0) and 1 or 0, left
+end
+
+-- WHO IS THE TANK? The group window's Main Tank role first - that is the one the player set - then the
+-- first warrior/paladin/shadowknight in the group, in the window's order.
+function group_tank()
+    local mt = ''
+    pcall(function() mt = tostring(mq.TLO.Group.MainTank.Name() or '') end)
+    if mt ~= '' and mt ~= 'NULL' then return mt end
+    for _, nm in ipairs(ordered_members()) do
+        if TANK_CLASS[member_class(nm)] then return nm end
+    end
+    return nil
+end
+
+-- FIRE A DISC ON THE TANK. Target the tank, /disc, put the old target back.
+-- /disc, NOT E3: confirmed 2026-07-31 that the client's own command is what works for this disc - every
+-- E3 form (CastType tokens, a trailing target id) failed. NO QUOTES: the client takes the rest of the line
+-- as the name, quotes included. /disc uses the current target, which is why the tank is targeted first.
+-- Called from the main loop (magicWanted) or a bind, never from an ImGui callback, so waiting is safe.
+function disc_fire_on_tank(name)
+    local have, secs0 = disc_click_state(name)
+    if have == 0 then log('\\ay[disc] I do not have %s\\ax', name); return end
+    if (secs0 or 0) > 0 then log('\\ay[disc] %s is on cooldown (%ds) - not firing\\ax', name, secs0); return end
+    local prevID = 0
+    pcall(function() prevID = tonumber(mq.TLO.Target.ID()) or 0 end)
+    local tank = group_tank()
+    local tid = 0
+    if tank then pcall(function() tid = tonumber(mq.TLO.Spawn('pc =' .. tank).ID()) or 0 end) end
+    if tid > 0 then
+        if prevID ~= tid then
+            pcall(function() mq.cmdf('/target id %d', tid) end)
+            mq.delay(600, function() return (tonumber(mq.TLO.Target.ID()) or 0) == tid end)
+        end
+    else
+        log('\\ay[disc] no tank found in zone (%s) - firing %s on my current target\\ax', tostring(tank or 'none'), name)
+    end
+    local tnm = ''
+    pcall(function() tnm = tostring(mq.TLO.Target.CleanName() or '') end)
+    pcall(function() mq.cmdf('/disc %s', name) end)
+    -- Instant: if the timer has not started in 1.5s it did not go off.
+    mq.delay(1500, function() local _, s = disc_click_state(name); return (s or 0) > 0 end)
+    local _, secs1 = disc_click_state(name)
+    if (secs1 or 0) > 0 then
+        log('[disc] %s on %s - cooldown now %ds', name, (tnm ~= '' and tnm) or 'no target', secs1)
+    else
+        local tt = ''
+        pcall(function() tt = tostring(mq.TLO.Spell(name).TargetType() or '') end)
+        log('\\ay[disc] %s did not go off on %s (spell target type: %s) - press it again\\ax',
+            name, (tnm ~= '' and tnm) or 'no target', tt)
+    end
+    -- PUT THE OLD TARGET BACK, so a melee goes straight back to the mob it was hitting.
+    if tid > 0 and prevID > 0 and prevID ~= tid then
+        pcall(function() mq.cmdf('/target id %d', prevID) end)
+    end
+end
+
 -- have / recast-remaining / is-it-running / how-much-is-left, for an ITEM or a SPELL.
 function magic_state(e)
+    if e.disc then return disc_click_state(e.disc) end
     -- AA FIRST, because it is neither of the other two.
     if e.aa then
         local secs = 0
@@ -10716,6 +10823,7 @@ end
 function magic_click(key)
     local e = magic_source(key)
     if not e then return end
+    if e.disc then disc_fire_on_tank(e.disc); return end
     if e.aa then
         -- STRAIGHT TO THE CLIENT FOR AN AA, not through E3.
         local aid = 0
@@ -10862,7 +10970,7 @@ function draw_magic_buttons()
             drewAny = true
             do
                 local e1 = byGroup[g][1]
-                ui_row_label(g, e1.name or e1.spell or e1.aa, e1.name and 'item' or (e1.spell and 'spell') or 'aa')
+                ui_row_label(g, e1.name or e1.spell or e1.disc or e1.aa, e1.name and 'item' or ((e1.spell or e1.disc) and 'spell') or 'aa')
             end
             ui_row_reset()
             ImGui.SameLine()
