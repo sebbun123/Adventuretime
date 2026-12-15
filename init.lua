@@ -1,40 +1,25 @@
 -- ===========================================================================
---  AdventureTime 1.23  -  group consumable distributor for MacroQuest
+--  AdventureTime 1.24  -  group helper for MacroQuest (Project Lazarus)
 -- ===========================================================================
---  Keeps a boxed group topped up on shared consumables (Project Lazarus
---  "Draught" potions, Orb of Shadows, and Emerald) without hand-trading pots
---  around. You set a per-item target; it shuffles everyone's stock so each
---  character carries what it needs, and buys the shortfall for the one
---  purchasable item.
+--  Runs alongside E3 on every character in a boxed group and gives one
+--  "driver" window over the group: burns, rez, tribute, the group draught
+--  buttons, placate/pacify and the rest.
+--  (The old consumable hand-out - Give out / Collect all / the count board -
+--  was removed in 1.24.5.)
 --
 --  HOW TO USE
 --    * Run it on EVERY character in the group:  /lua run adventuretime
 --    * Open the window on ONE character (your "driver", usually the tank):  /at
---    * Set how many of each item everyone should carry, then click:
---        Give out    - whoever holds the most of an item tops the short
---                      characters up to target; the driver buys the shortfall
---                      for purchasable items (Emerald).
---        Collect all - pulls every tracked item onto the clicking character
---                      (consolidate, then Give out again to redistribute).
---        Close all   - shuts every instance across the group.
---    * The board shows each toon's count per item:
---        green = at target,  red = short,  grey = holds some but won't use them.
+--    * Close all shuts every instance across the group.
 --
---  It auto-detects your peer network (E3 /e3bct, EQBC /bct, or DanNet /dex),
---  starts itself on any groupmate that isn't running it, pauses E3 during the
---  trades, and is class-aware (endurance pots skip casters, mana pots skip
---  melee - see WANTS_ENDURANCE / WANTS_MANA below).
+--  It auto-detects your peer network (E3 /e3bct, EQBC /bct, or DanNet /dex)
+--  and starts itself on any groupmate that isn't running it.
 --
 --  RGMERCS GROUPS:  /lua run adventuretime/rg  instead (see rg.lua beside this file). Same code;
 --                 it pins bot control to RGMercs and sends casts natively rather than via E3.
 --  REQUIREMENTS:  MacroQuest with a Lua/ImGui build + one of E3 / EQBC / DanNet.
 --  INSTALL:       put AdventureTime.lua in your MacroQuest  lua/  folder.
---  SETTINGS:      per-item targets persist to AdventureTime_targets.ini beside
---                 this file.
---
---  Item names, the Emerald vendor (Audri Deepfacet), and the class lists are
---  Project Lazarus specific - edit ITEMS / VENDOR / WANTS_* near the top to fit
---  a different server or consumable set. Provided as-is; have fun out there.
+--  Provided as-is; have fun out there.
 -- ===========================================================================
 
 -- THE WHOLE RUN, CAUGHT (1.21.1). An error used to go only to the MQ console and the character simply
@@ -116,7 +101,7 @@ local SHOW_UI = (ARGS[1] ~= 'worker')
 MQCLEAR_EVERY_MS = 3600000   -- workers: /mqclear this often (0 = never); see the main loop
 -- VERSION vs BUILD_TAG.
 VERSION = '1.24'
-local BUILD_TAG = '1.24.4'  -- bump on every change; prints on startup
+local BUILD_TAG = '1.24.5'  -- bump on every change; prints on startup
 
 -- ONE PLACE FOR THE UI COLOURS.
 UI_SECTION = {
@@ -740,8 +725,6 @@ function ui_name_button(label, id, colour)
     return clicked
 end
 
--- Until when we will accept an incoming trade.
-expectTradeUntil = 0
 
 -- File logging: mirror every line to AdventureTime_<name>_log.txt (fresh each run, flushed per line) so
 -- a run can be reconstructed from the file - same as the crafter/listener.
@@ -999,36 +982,6 @@ function log(fmt, ...)   -- global (1.22.0): modules use it
 end
 function rezlog(fmt, ...)   -- file-only (keeps the [rez] chatter out of the MQ window)
     log_to_file(safe_fmt(fmt, ...))
-end
-
--- ---------------------------------------------------------------------------
--- Items. The six draughts each come in I and II; Orb of Shadows is a single item. `key` is a stable
--- id for encoding across the peer network (no spaces).
--- ---------------------------------------------------------------------------
-local DRAUGHTS = {
-    'Draught of Shimmering Reflection',
-    'Draught of Opulent Healing',
-    'Draught of Frenzied Endurance',
-    'Draught of Fleeting Fortitude',
-    'Draught of Earthen Grit',
-    'Draught of Inferno Ward',
-    'Draught of the Clear Mind',
-}
-local ITEMS = {}
-for _, base in ipairs(DRAUGHTS) do
-    ITEMS[#ITEMS + 1] = base .. ' I'
-    ITEMS[#ITEMS + 1] = base .. ' II'
-end
-ITEMS[#ITEMS + 1] = 'Orb of Shadows'
-ITEMS[#ITEMS + 1] = 'Emerald'
-ITEMS[#ITEMS + 1] = 'Ruby'
-
--- Everything a REFRESH should read. Give out still walks ITEMS on its own, so a general hand-out never
--- disturbs the alt items - but "what has everyone got" means all of it.
-function all_items()
-    local t = {}
-    for _, it in ipairs(ITEMS) do t[#t + 1] = it end
-    return t
 end
 
 -- ---------------------------------------------------------------------------
@@ -1500,78 +1453,18 @@ function pot_drink(base)
 end
 
 
--- Purchasable items: if the group can't cover the targets, the DRIVER (the character running this Lua)
--- buys the shortfall from this vendor and hands it out. Emerald is the only buyable one for now. Kept
--- self-contained on purpose - no dependency on Lazcraft's merchant map.
-local VENDOR = { ['Emerald'] = 'Audri Deepfacet' }
-
--- Classes that DO use endurance (melee + hybrids - "if they can use a tome, they can use endurance").
--- Matched on the 3-letter class short-name; anyone not listed skips the Frenzied Endurance AND Earthen Grit draughts.
--- WAR Warrior, PAL Paladin, SHD Shadow Knight, BST Beastlord, RNG Ranger, ROG Rogue, MNK Monk,
--- BER Berserker, BRD Bard. The pure casters (CLR/DRU/SHM/NEC/WIZ/MAG/ENC) are simply left out.
-local WANTS_ENDURANCE = { WAR = true, PAL = true, SHD = true, BST = true, RNG = true, ROG = true, MNK = true, BER = true, BRD = true }
-local function is_endurance(item) return item:find('Frenzied Endurance', 1, true) ~= nil or item:find('Earthen Grit', 1, true) ~= nil end
--- Classes that use mana - the Clear Mind (mana) draught is skipped for everyone else (pure melee).
-local WANTS_MANA = { CLR = true, DRU = true, SHM = true, NEC = true, WIZ = true, MAG = true, ENC = true }
--- Class strings arrive from two places (Me.Class.ShortName locally, a /dquery for peers) and the
--- unknown value is '?', not ''. Normalise here, and treat anything we could not resolve as UNKNOWN so
--- the caller can skip the class filter entirely rather than reading '?' as "a class that does not want
--- this" - which greyed out Clear Mind on priests whenever the class query happened to fail.
-local CLASS_SHORT = { WARRIOR='WAR', CLERIC='CLR', PALADIN='PAL', RANGER='RNG', SHADOWKNIGHT='SHD',
-                      ['SHADOW KNIGHT']='SHD', DRUID='DRU', MONK='MNK', BARD='BRD', ROGUE='ROG',
-                      SHAMAN='SHM', NECROMANCER='NEC', WIZARD='WIZ', MAGICIAN='MAG', ENCHANTER='ENC',
-                      BEASTLORD='BST', BERSERKER='BER' }
-function class_key(c)
-    c = tostring(c or ''):upper()
-    if c == '' or c == '?' or c == 'NULL' then return nil end   -- unknown: do not filter on it
-    return CLASS_SHORT[c] or c
-end
-local function is_mana(item) return item:find('Clear Mind', 1, true) ~= nil end
--- Rubies are a cleric reagent - nobody else consumes them, so they are greyed everywhere else exactly
--- as endurance draughts are on casters and Clear Mind is on pure melee. Same mechanism, one more table:
--- the grid should say "this toon will never use these" rather than showing a red shortfall against a
--- target that does not apply to them.
-local WANTS_RUBY = { CLR = true }
-local function is_ruby(item) return item == 'Ruby' end
 
 -- Encode/decode an item name for passing over the peer command channel (names have spaces).
 local function enc(name) return (tostring(name):gsub(' ', '_')) end
 local function dec(name) return (tostring(name):gsub('_', ' ')) end
 
--- ---------------------------------------------------------------------------
--- Settings: per-character target qty for each item, persisted to Adventure Time/Settings/<char>.ini.
--- ---------------------------------------------------------------------------
-local target = {}   -- itemName -> target qty per character
-for _, it in ipairs(ITEMS) do target[it] = 0 end
-
+-- Folder this file lives in. Only the icon cache uses it now (AdventureTime_icons.ini beside this file).
 local SETTINGS_PATH
 do
     local dir
     local okSrc, src = pcall(function() return debug.getinfo(1, 'S').source end)
     if okSrc and src then dir = tostring(src):gsub('^@', ''):match('^(.*[/\\])') end
-    dir = dir or ''
-    -- A single tiny file right beside AdventureTime.lua - no subfolder to create, and it SURVIVES
-    -- swapping in a new build of the script (unlike baking the numbers into the .lua itself). Targets
-    -- are a group-wide policy ("everyone gets N"), so one shared file, not per-character.
-    SETTINGS_PATH = dir .. 'AdventureTime_targets.ini'
-    local fh = io.open(SETTINGS_PATH, 'r')
-    if fh then
-        for line in fh:lines() do
-            local k, v = line:match('^(.-)%s*=%s*(%d+)%s*$')
-            if k and target[dec(k)] ~= nil then target[dec(k)] = tonumber(v) end
-        end
-        fh:close()
-    end
-end
--- Renamed from save_settings: a SECOND local save_settings further down (the UI settings one) shadowed
--- this from its own definition onward, so every call site resolved to that instead. Targets were never
--- written, and editing one rewrote the UI settings file.
-local function save_targets()
-    local fh = io.open(SETTINGS_PATH, 'w')
-    if not fh then return end
-    fh:write('; AdventureTime per-character target quantities\n')
-    for _, it in ipairs(ITEMS) do fh:write(string.format('%s=%d\n', enc(it), target[it] or 0)) end
-    fh:close()
+    SETTINGS_PATH = (dir or '') .. 'AdventureTime_targets.ini'
 end
 
 
@@ -1840,10 +1733,6 @@ function group_members()
     return list
 end
 
--- ---------------------------------------------------------------------------
--- Counts. Own count is local; a peer's count comes from its pushed report, else a live DanNet query of
--- FindItemCount, else (E3/EQBC) the /at_count_multi batch reply (bags, i.e. what can actually be traded).
--- ---------------------------------------------------------------------------
 myName = mq.TLO.Me.Name() or ''   -- global (1.22.0): modules use it
 
 -- ===== EVERQUEST ICONS =====
@@ -2028,48 +1917,7 @@ do
     end
     at_alive_touch()
 end
--- Count what's in BAGS only, NOT worn/equipped slots. FindItemCount includes equipped items AND the
--- augments slotted into them, so an aug sharing a name with a tradeable item would inflate the count and
--- we'd promise to hand over something that's actually in our gear. Bags-only is the right scope for
--- trading. (No bank here - AdventureTime only ever hands over what's on hand.)
-local function my_count(item)
-    local target = (item or ''):lower()
-    local total  = 0
-    local ok = pcall(function()
-        for pk = 1, 12 do
-            local slot = mq.TLO.Me.Inventory('pack' .. pk)
-            if (slot.ID() or 0) > 0 then
-                local cap = slot.Container() or 0
-                if cap > 0 then                                   -- a bag: count its contents
-                    for i = 1, cap do
-                        local it = slot.Item(i)
-                        if (it.ID() or 0) > 0 and (it.Name() or ''):lower() == target then
-                            local c = it.Stack() or 1
-                            total = total + (c < 1 and 1 or c)
-                        end
-                    end
-                elseif (slot.Name() or ''):lower() == target then -- a plain item directly in an inventory slot
-                    local c = slot.Stack() or 1
-                    total = total + (c < 1 and 1 or c)
-                end
-            end
-        end
-    end)
-    if not ok then return 0 end
-    return total
-end
-
--- Peer counts via request/reply (reliable, unlike a raw DanNet query): the driver sends /at_count to a
--- toon, that toon answers with /at_have <me> <item> <count>, and the driver reads the reply. Both binds
--- live on every instance since the tool runs everywhere.
-local reportedCounts = {}   -- "peerlower|item" -> count
 pcall(function()
-    -- On a PEER: someone asks how many of an item we hold; answer back to them.
-    mq.bind('/at_count', function(driver, encItem)
-        if not driver or not encItem then return end
-        peer_cmdf(driver, '/at_have %s %s %d', myName, encItem, my_count(dec(encItem)))
-    end)
-    -- On the DRIVER: record a peer's reported count.
     -- On the DRIVER: a worker's buff window when one of its burn items fired with no buff (1.23.1).
     mq.bind('/at_burnwhy', function(peer, encItem, nb, mb, ns, by, dsc, sh)
         if not peer or not encItem then return end
@@ -2086,504 +1934,7 @@ pcall(function()
         if not keys or keys == '-' then burnMissing[peer][dec(encItem)] = nil
         else burnMissing[peer][dec(encItem)] = burn_key_set((keys:gsub('~', ' '))) end
     end)
-    mq.bind('/at_have', function(peer, encItem, n)
-        if not peer or not encItem then return end
-        reportedCounts[peer:lower() .. '|' .. dec(encItem)] = tonumber(n) or 0
-    end)
 end)
-
--- Direct DanNet query: ask a peer to evaluate a TLO and read the answer back. QUOTE the query - names
--- with spaces (FindItemCount[=Powder of Ro]) get chopped at the first space otherwise. This replaces the
--- /at_count request/reply: no handshake spam, and it works as long as the peer runs DanNet (it does NOT
--- need to be running AdventureTime). Ported from Lazcraft's proven dannet_query.
-
-
--- Batched counts: ask each toon for EVERY item in one round-trip (like Lazcraft's multi-check), instead
--- of one query per item per toon. counts[peerlower][item] = n after query_all_counts.
-local counts = {}
-pcall(function()
-    -- PEER: answer a whole batch of items in one reply (enc:count pairs, comma-separated).
-    mq.bind('/at_count_multi', function(driver, list)
-        if not driver or not list then return end
-        local parts = { '__class:' .. (mq.TLO.Me.Class.ShortName() or '?') }
-        for encItem in list:gmatch('[^,]+') do parts[#parts + 1] = encItem .. ':' .. my_count(dec(encItem)) end
-        peer_cmdf(driver, '/at_have_multi %s %s', myName, table.concat(parts, ','))
-    end)
-    -- DRIVER: store a peer's batch.
-    mq.bind('/at_have_multi', function(peer, list)
-        if not peer then return end
-        local pl = peer:lower()
-        counts[pl] = counts[pl] or {}
-        for pair in (list or ''):gmatch('[^,]+') do
-            local e, v = pair:match('^(.-):(.+)$')
-            if e == '__class' then counts[pl].__class = dec(v)
-            elseif e then counts[pl][dec(e)] = tonumber(v) end
-        end
-        counts[pl].__got = true
-        -- WHEN it answered, so a pass can tell its own reply from one still in flight from an earlier
-        -- ask (the batch fallback re-asks silent peers; a late reply to round 1 must not satisfy round 2
-        -- of the NEXT pass with numbers from before the trade).
-        counts[pl].__gotAt = mq.gettime()
-    end)
-end)
-
--- Ask every peer for ALL item counts at once (self counted locally). Fills `counts`; returns when all
--- have replied or a short timeout elapses.
-local peerClass = {}   -- peerlower -> class ShortName; static per character, so query it once and cache
--- PER-PEER PIPELINE: each peer works through the item list on its OWN, one outstanding query at a time
--- (Laz DanNet's single-.Q-slot rule), but peers run in PARALLEL - the instant a peer answers its current
--- item we fire its next one, while other peers are still on earlier items. So a jittery/slow peer no
--- longer gates every item-sweep; total time is bounded by the busiest single peer, not the sum of
--- per-item worst cases. A fire and its read are always a poll-tick apart, so we never read a stale slot.
--- NOTE: this REPLACES the counts table, it does not merge into it. Anything not in `items` is gone
--- afterwards - so this is a full-refresh call and a partial list will blank every other row on the
--- board. Pass all_items() unless you genuinely want everything else discarded.
--- ===== PUSHED COUNTS =====
--- A worker counting its OWN bags is a local read: instant, and it already knows when the number changed.
--- The dquery pass below asks the driver to pull the same information 90 queries at a time, which measured
--- 5.5 seconds every startup - and the comment on dannet_query explains why it was built that way: it
--- works on a peer that is NOT running AdventureTime.
--- That fallback is worth keeping, but it is not the usual case: the driver launches a worker on every
--- group member. So push when we can and pull only for whoever did not report - the same split the burn
--- poll has used all along, and what makes the aug table fill instantly.
--- INDEXES, NOT NAMES, on the wire: the item list is fixed and ordered, and 'Draught of Shimmering
--- Reflection II' would otherwise be split across arguments the moment it hit a bind.
-countsPush = {}      -- [peerlower] = { [item] = n, at = gettime }
-countsPushAt, countsPushLast = 0, ''   -- worker side: when we last pushed, and what we sent
-COUNTS_FRESH = 90000 -- a push older than this is not trusted; the pass re-pulls that peer
-
--- THE BAG WALK ONLY WHEN SOMETHING MOVED. The walk stays (bags only - see my_count), but a 17-item
--- FindItemCount signature is checked first and the last blob reused while it holds.
-countsSig, countsSigBlob = nil, nil
-function counts_push_blob()
-    local sig = {}
-    for i, nm in ipairs(ITEMS) do
-        local c = 0
-        pcall(function() c = tonumber(mq.TLO.FindItemCount('=' .. nm)()) or 0 end)
-        sig[i] = c
-    end
-    local sk = table.concat(sig, ',')
-    if countsSigBlob and sk == countsSig then return countsSigBlob end
-    local blob = counts_push_walk()
-    countsSig, countsSigBlob = sk, blob
-    return blob
-end
-function counts_push_walk()
-    -- ONE PASS OVER THE BAGS, counting every item as we go.
-    -- This used to call my_count once per item, and my_count walks all twelve bags from scratch - so
-    -- eighteen items meant eighteen full inventory walks, thousands of TLO reads, and the loop stopped
-    -- dead for THREE TO FOUR SECONDS every time it ran. The slow-phase timer caught it holding the tick
-    -- for 4001ms, which is where the invis stagger came from: a caster mid-push picks its cast message up
-    -- four seconds late.
-    -- Walking once and tallying is the same information for a fraction of the reads.
-    local want = {}
-    for i, it in ipairs(ITEMS) do want[(it or ''):lower()] = i end
-    local tally = {}
-    pcall(function()
-        for pk = 1, 12 do
-            local slot = mq.TLO.Me.Inventory('pack' .. pk)
-            if (tonumber(slot.ID()) or 0) > 0 then
-                local cap = tonumber(slot.Container()) or 0
-                if cap > 0 then
-                    for s = 1, cap do
-                        local it = slot.Item(s)
-                        local nm = tostring(it.Name() or ''):lower()
-                        local idx = want[nm]
-                        if idx then tally[idx] = (tally[idx] or 0) + (tonumber(it.Stack()) or 1) end
-                    end
-                else
-                    -- Not a bag: the pack slot holds the item itself.
-                    local nm = tostring(slot.Name() or ''):lower()
-                    local idx = want[nm]
-                    if idx then tally[idx] = (tally[idx] or 0) + (tonumber(slot.Stack()) or 1) end
-                end
-            end
-        end
-    end)
-    local parts = {}
-    for i = 1, #ITEMS do
-        if (tally[i] or 0) > 0 then parts[#parts + 1] = i .. ':' .. tally[i] end
-    end
-    -- Only non-zero entries travel. Everything absent is zero, which is most of the list on most toons.
-    return (#parts > 0) and table.concat(parts, ',') or '-'
-end
-
--- ONE BAG WALK FOR THE WHOLE LIST. my_count walks every bag per item; eighteen items was eighteen
--- walks and about 1.4s of blocked loop on every refresh. Same scope as my_count: bags only.
-function my_counts_map(items)
-    local want, out = {}, {}
-    for _, it in ipairs(items) do want[(it or ''):lower()] = it; out[it] = 0 end
-    pcall(function()
-        for pk = 1, 12 do
-            local slot = mq.TLO.Me.Inventory('pack' .. pk)
-            if (slot.ID() or 0) > 0 then
-                local cap = slot.Container() or 0
-                if cap > 0 then
-                    for i = 1, cap do
-                        local it = slot.Item(i)
-                        if (it.ID() or 0) > 0 then
-                            local nm = want[(it.Name() or ''):lower()]
-                            if nm then
-                                local c = it.Stack() or 1
-                                out[nm] = out[nm] + (c < 1 and 1 or c)
-                            end
-                        end
-                    end
-                else
-                    local nm = want[(slot.Name() or ''):lower()]
-                    if nm then
-                        local c = slot.Stack() or 1
-                        out[nm] = out[nm] + (c < 1 and 1 or c)
-                    end
-                end
-            end
-        end
-    end)
-    return out
-end
-local function query_all_counts(peers, items)
-    counts = { [myName:lower()] = { __got = true, __class = mq.TLO.Me.Class.ShortName() or '?' } }
-    do
-        local mine = my_counts_map(items)
-        for _, it in ipairs(items) do counts[myName:lower()][it] = mine[it] or 0 end
-    end
-    for _, p in ipairs(peers) do counts[p:lower()] = counts[p:lower()] or {} end
-    if #peers == 0 or #items == 0 then
-        for _, p in ipairs(peers) do counts[p:lower()].__got = true end
-        return
-    end
-
-    -- TAKE THE PUSHES FIRST, QUERY ONLY WHAT IS LEFT.
-    -- A worker that reported recently has already done this work locally, and its answer is better than
-    -- ours would be - it counted its own bags rather than us asking across the network 18 times.
-    -- Only peers with no recent push get queried, which on a normal group is none of them: the pass goes
-    -- from 90 queries to zero without losing the ability to read a peer that is not running the script.
-    local need, fromPush = {}, 0
-    for _, p in ipairs(peers) do
-        local pu = countsPush[p:lower()]
-        if pu and (mq.gettime() - (pu.at or 0)) < COUNTS_FRESH then
-            for _, it in ipairs(items) do counts[p:lower()][it] = pu[it] or 0 end
-            counts[p:lower()].__got = true
-            fromPush = fromPush + 1
-        else
-            need[#need + 1] = p
-        end
-    end
-    if #need == 0 then
-        log('[counts] %d peer(s) from their own reports - no queries needed', fromPush)
-        -- Currency is NOT asked here: every caller that shows or uses it asks for it right after.
-        return
-    end
-    if fromPush > 0 then
-        log('[counts] %d peer(s) reported; querying the other %d', fromPush, #need)
-    end
-    peers = need
-
-    -- ===== NON-DANNET FALLBACK: the batch request/reply that already exists =====
-    -- /dquery and DanNet(peer).Q are DanNet's. On E3 and EQBC the same question goes through
-    -- /at_count_multi -> /at_have_multi: the worker counts its own bags once and answers every item plus
-    -- its class in one message. Same reliability model as query_alt_currency - wait, re-ask only the
-    -- silent ones, three rounds - and the same rule as the DanNet pass below: a peer that never answers
-    -- is UNKNOWN for every item, never zero. held() ends in 'or 0', so a nil that was not marked
-    -- __unknown would read as 'carries none' and earn a full hand-out.
-    -- Unlike /dquery this needs the peer to be RUNNING AdventureTime, which the driver guarantees for
-    -- its own boxes (bring_up_group) and cannot for a player - who simply stays silent and unknown.
-    if not peerChan then peer_detect() end
-    if peerChan ~= 'dannet' then
-        local t0relay = mq.gettime()
-        local encoded = {}
-        for _, it in ipairs(items) do encoded[#encoded + 1] = enc(it) end
-        local list = table.concat(encoded, ',')
-        -- Class first, for free, exactly as the DanNet pass does below. The reply carries it too.
-        for _, p in ipairs(peers) do
-            if not peerClass[p:lower()] then
-                local c = (member_class(p) or ''):upper()
-                if c ~= '' and c ~= '?' then peerClass[p:lower()] = c end
-            end
-        end
-        local askedAt = mq.gettime()
-        local function answered(p)
-            local c = counts[p:lower()]
-            return c and c.__gotAt and c.__gotAt >= askedAt
-        end
-        local waiting = {}
-        for _, p in ipairs(peers) do
-            counts[p:lower()].__got = nil
-            waiting[#waiting + 1] = p
-        end
-        for round = 1, 3 do
-            for _, p in ipairs(waiting) do
-                pcall(function() peer_cmdf(p, '/at_count_multi %s %s', myName, list) end)
-                mq.delay(60)   -- spacing, same as the currency ask: bunched relays are what get dropped
-            end
-            local deadline = mq.gettime() + 2500
-            while mq.gettime() < deadline do
-                mq.doevents(); mq.delay(50)
-                local still = {}
-                for _, p in ipairs(waiting) do if not answered(p) then still[#still + 1] = p end end
-                waiting = still
-                if #waiting == 0 then break end
-            end
-            if #waiting == 0 then break end
-            if round < 3 then
-                log('[counts] no batch answer from %s - re-asking (round %d)', table.concat(waiting, ', '), round + 1)
-            end
-        end
-        local miss = 0
-        for _, p in ipairs(peers) do
-            local pl = p:lower()
-            if answered(p) then
-                local cls = tostring(counts[pl].__class or ''):upper()
-                if cls ~= '' and cls ~= '?' then peerClass[pl] = cls end
-            end
-            counts[pl].__class = peerClass[pl] or '?'   -- '?' = unknown; class_key() treats it as 'do not filter'
-            for _, it in ipairs(items) do
-                if counts[pl][it] == nil then
-                    counts[pl].__unknown = counts[pl].__unknown or {}
-                    counts[pl].__unknown[it] = true
-                    miss = miss + 1
-                end
-            end
-            counts[pl].__got = true
-        end
-        if #waiting > 0 then
-            log('\\ay[counts] %s never answered /at_count_multi - shown as ? (not running AdventureTime, or not ours)\\ax',
-                table.concat(waiting, ', '))
-        end
-        log('[counts] %s batch done in %dms - %d/%d answered%s', peerChan, mq.gettime() - t0relay,
-            (#peers * #items) - miss, #peers * #items, miss > 0 and string.format(', %d still unknown', miss) or '')
-        return
-    end
-
-    local t0all = mq.gettime()
-    -- Ask the group to hold its chatter. Generous window, refreshed below if the pass runs long.
-    pcall(function() peer_bcast('/at_quiet %d', 15000) end)
-
-    local function fire(p, q) pcall(function() mq.cmdf('/squelch /dquery %s -q "%s"', p, q) end) end
-    local function readQ(p, q)
-        local got, raw = nil, 'nil'
-        pcall(function()
-            local v = mq.TLO.DanNet(p).Q(q)()
-            raw = (v == nil) and 'nil' or tostring(v)
-            if v ~= nil and raw ~= '' and raw ~= 'NULL' then got = raw end
-        end)
-        return got, raw
-    end
-
-    -- Class needs NO network. member_class reads it from burnClass (pushed by peers on their burn
-    -- reports) and falls back to a local spawn lookup - both free. It used to be a /dquery per peer,
-    -- which is one more thing to lose under load: when it lost, the class became '?' and every
-    -- class-gated decision went wrong for that toon until the next run. A query we do not send cannot
-    -- fail. Only peers that resolve to nothing fall through to the query.
-    local need = {}
-    for _, p in ipairs(peers) do
-        if not peerClass[p:lower()] then
-            local c = (member_class(p) or ''):upper()
-            if c ~= '' and c ~= '?' then peerClass[p:lower()] = c else need[#need + 1] = p end
-        end
-    end
-    if #need > 0 then
-        for _, p in ipairs(need) do fire(p, 'Me.Class.ShortName') end
-        local dl, left = mq.gettime() + 1500, #need
-        while left > 0 and mq.gettime() < dl do
-            mq.delay(10)
-            for _, p in ipairs(need) do
-                if peerClass[p:lower()] == nil then
-                    local v = readQ(p, 'Me.Class.ShortName')
-                    if v then peerClass[p:lower()] = v; left = left - 1 end
-                end
-            end
-        end
-        -- Deliberately NOT caching a failure: leaving it nil means the next run retries, instead of a
-        -- single unlucky query poisoning this toon's class for the rest of the session.
-        for _, p in ipairs(need) do
-            if not peerClass[p:lower()] then log('[counts] class unresolved for %s - will retry next run', p) end
-        end
-    end
-    for _, p in ipairs(peers) do counts[p:lower()].__class = peerClass[p:lower()] or '?' end   -- '?' = unknown; class_key() treats it as 'do not filter'
-
-    -- Item counts, pipelined per peer. On a nil (a query lost under load, NOT a real 0) we RE-FIRE the same
-    -- item a few times before giving up on it - transient drops recover. We only abandon a whole peer after
-    -- several CONSECUTIVE items fail all their retries (genuinely dark, e.g. DanNet not answering at all).
-    local qstr = {}
-    for i, it in ipairs(items) do qstr[i] = ('FindItemCount[=%s]'):format(it) end
-    local idx, firedAt, tries, dead, ans, fired = {}, {}, {}, {}, {}, {}
-    for _, p in ipairs(peers) do idx[p] = 1; tries[p] = 0; dead[p] = 0; ans[p] = 0; fired[p] = false end
-
-    local PER_Q      = 300   -- a working query answers in ~50ms; no answer in this long = lost, re-fire
-    local MAX_TRIES  = 3     -- re-fires of one item before we park it for the sweep below
-    local MAX_DEAD   = 4     -- consecutive fully-failed items before we call the peer dark and drop it
-    -- Starting gap is derived from a TIME BUDGET, not hardcoded. 5 peers x 16 items = 80 queries, so
-    -- the old fixed 25ms was really a 2-second budget by accident - fast, and far too tight: bunched
-    -- fires are exactly what DanNet drops. Spending 5s instead roughly triples the spacing and the
-    -- pass then usually finishes first time, which is quicker overall than 2s plus a retry storm.
-    -- Clamped so a tiny run does not crawl and a huge one does not take all day.
-    -- 3000, arrived at by measurement rather than by feel. The budget sets the fire gap, and that gap is
-    -- pure deliberate spacing - at the old 5000 it was 4.95s of a 7.4s pass spent waiting on purpose.
-    -- Three runs settled where the floor is:
-    --   5000 -> 55ms gap -> 7402ms,  2 re-fires
-    --   2000 -> 25ms gap -> 4680ms,  3 re-fires
-    --   2000 -> 25ms gap -> 5329ms, 11 re-fires
-    -- All answered 90/90, so 25ms works - but eleven retries on the third run says it sits right at the
-    -- edge, and retry traffic is the thing that turned an earlier pass into a 22-second storm.
-    -- 3000 gives ~33ms: most of the saving, with margin.
-    -- WORTH KNOWING ABOUT THE SAFETY NET: the adaptive widening only triggers when an item EXHAUSTS its
-    -- retries, not when one merely needs a retry. Those eleven all succeeded, so the gap never widened.
-    -- It will still catch a genuinely failing network, but it is coarser than 'it self-corrects' implies,
-    -- which is why the starting value is worth getting right rather than leaning on it.
-    local BUDGET_MS  = 3000
-    local FIRE_GAP   = math.max(25, math.min(150, math.floor(BUDGET_MS / math.max(1, #peers * #items))))
-    local lastFire   = 0     -- gettime of the last fire (global), so no two queries go out the same instant
-    -- Adaptive gap. A fixed stagger cannot know how much this network can take, so it either wastes
-    -- time when things are fine or floods when they are not. Widen on every exhausted item, and creep
-    -- back down after a run of clean answers. Retrying INTO the congestion that caused the miss is
-    -- what turned an ~2s job into a 22s one.
-    local gap, GAP_MAX, goodRun, refires = FIRE_GAP, 250, 0, 0
-    log('[counts] %d peers x %d items = %d queries, %dms gap (%.1fs budget)',
-        #peers, #items, #peers * #items, FIRE_GAP, BUDGET_MS / 1000)
-    local unresolved = {}   -- { {peer, itemIndex}, ... } parked for the quiet sweep after the main pass
-    -- REPORT PER CHARACTER, AS EACH ONE FINISHES. The pass interleaves every peer at once - that is what
-    -- keeps it fast - but the only output was one line at the very end, so a run that took eight seconds
-    -- looked like eight seconds of nothing followed by a total.
-    -- Saying who is done as they finish turns that into visible progress, and it names the slow one:
-    -- when a pass drags, this shows five peers answering in two seconds and one taking the rest.
-    local doneAt = {}
-    local function peer_done(pp)
-        if doneAt[pp] then return end
-        doneAt[pp] = mq.gettime()
-        local got = 0
-        for _, it in ipairs(items) do
-            if counts[pp:lower()] and counts[pp:lower()][it] ~= nil then got = got + 1 end
-        end
-        log('[counts]   %-9s %2d/%d in %.1fs', pp, got, #items, (doneAt[pp] - t0all) / 1000)
-    end
-    -- Deadline scales with the budget rather than sitting at a flat 20s.
-    local hardDl = mq.gettime() + math.max(20000, BUDGET_MS * 4)
-    local function pending() for _, p in ipairs(peers) do if idx[p] then return true end end return false end
-    local nextLog = mq.gettime() + 700
-
-    while pending() and mq.gettime() < hardDl do
-        mq.delay(10)
-        for _, p in ipairs(peers) do
-            local i = idx[p]
-            if i then
-                if not fired[p] then
-                    -- item i needs firing; only fire if the global gap has passed, so fires never bunch up
-                    -- (DanNet drops queries when a burst goes out at once - that was the scattered nils).
-                    if mq.gettime() - lastFire >= gap then
-                        fire(p, qstr[i]); firedAt[p] = mq.gettime(); lastFire = mq.gettime(); fired[p] = true
-                    end
-                else
-                    local v, raw = readQ(p, qstr[i])
-                    if v then
-                        counts[p:lower()][items[i]] = tonumber(v) or 0
-                        ans[p] = ans[p] + 1; dead[p] = 0; tries[p] = 0
-                        goodRun = goodRun + 1
-                        if goodRun >= 8 and gap > FIRE_GAP then gap = math.max(FIRE_GAP, gap - 10); goodRun = 0 end
-                        idx[p] = i + 1; fired[p] = false
-                        if idx[p] > #items then idx[p] = nil; peer_done(p) end
-                    elseif (mq.gettime() - (firedAt[p] or 0)) > PER_Q then
-                        tries[p] = tries[p] + 1
-                        if tries[p] < MAX_TRIES then
-                            refires = refires + 1
-                            fired[p] = false                                -- lost query: re-fire same item (gated by the adaptive gap)
-                        else
-                            -- Park it rather than calling it 0. It gets one more go in the sweep, once
-                            -- every other peer has finished and there is nothing to contend with.
-                            unresolved[#unresolved + 1] = { p, i }
-                            gap = math.min(GAP_MAX, gap + 25); goodRun = 0
-                            dead[p] = dead[p] + 1; tries[p] = 0
-                            if dead[p] >= MAX_DEAD then                     -- several items in a row fully failed: peer is dark
-                                for j = i, #items do
-                                    if counts[p:lower()][items[j]] == nil then unresolved[#unresolved + 1] = { p, j } end
-                                end
-                                idx[p] = nil; log('[counts] %s DROPPED (dark) after item %d, ans %d', p, i, ans[p])
-                            else
-                                idx[p] = i + 1; fired[p] = false
-                                -- the success path guards this; the MISS path did not, so a miss on the
-                                -- LAST item walked off the end and then indexed counts[peer][nil].
-                                if idx[p] > #items then idx[p] = nil; peer_done(p) end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    -- Anything still in flight at the deadline joins the parked list - the sweep gets a crack at it too.
-    if pending() then
-        local st = {}
-        for _, p in ipairs(peers) do
-            if idx[p] then
-                st[#st + 1] = p .. '@item' .. idx[p]
-                for j = idx[p], #items do
-                    if counts[p:lower()][items[j]] == nil then unresolved[#unresolved + 1] = { p, j } end
-                end
-            end
-        end
-        log('[counts] !! HARD DEADLINE (%dms) - still pending: %s', mq.gettime() - t0all, table.concat(st, ', '))
-    end
-
-    -- QUIET SWEEP.
-    if #unresolved > 0 then
-        local before, t0sweep = #unresolved, mq.gettime()
-        log('[counts] sweep: retrying %d unanswered item(s) with the network quiet', before)
-        local SWEEP_GAP, SWEEP_Q, SWEEP_TRIES, sweepDl = 120, 800, 2, mq.gettime() + 12000
-        local still = {}
-        for _, u in ipairs(unresolved) do
-            local pr, ii = u[1], u[2]
-            if counts[pr:lower()][items[ii]] == nil and mq.gettime() < sweepDl then
-                local got = false
-                for _ = 1, SWEEP_TRIES do
-                    fire(pr, qstr[ii])
-                    local dl = mq.gettime() + SWEEP_Q
-                    while mq.gettime() < dl do
-                        mq.delay(20)
-                        local v = readQ(pr, qstr[ii])
-                        if v then counts[pr:lower()][items[ii]] = tonumber(v) or 0; got = true; break end
-                    end
-                    if got then break end
-                    mq.delay(SWEEP_GAP)
-                end
-                if not got then still[#still + 1] = { pr, ii } end
-            elseif counts[pr:lower()][items[ii]] == nil then
-                still[#still + 1] = { pr, ii }
-            end
-        end
-        log('[counts] sweep recovered %d/%d in %dms', before - #still, before, mq.gettime() - t0sweep)
-        for _, u in ipairs(still) do
-            local pl = u[1]:lower()
-            counts[pl].__unknown = counts[pl].__unknown or {}
-            counts[pl].__unknown[items[u[2]]] = true
-        end
-    end
-
-    do
-        -- Belt and braces: anything still nil after the sweep is UNKNOWN, and must NOT read as zero -
-        -- held() ends in 'or 0', so a nil would look like "carries none" and earn a full hand-out.
-        for _, p in ipairs(peers) do
-            local pl = p:lower()
-            for _, it in ipairs(items) do
-                if counts[pl][it] == nil then
-                    counts[pl].__unknown = counts[pl].__unknown or {}
-                    counts[pl].__unknown[it] = true
-                end
-            end
-        end
-    end
-    pcall(function() peer_bcast('/at_quiet 0') end)   -- pass over: everyone may talk again
-    for _, p in ipairs(peers) do counts[p:lower()].__got = true end
-    local miss = 0
-    for _, p in ipairs(peers) do
-        local u = counts[p:lower()].__unknown
-        if u then for _ in pairs(u) do miss = miss + 1 end end
-    end
-    -- refires and the final gap are the diagnostic: 0 re-fires with the gap still at its starting value
-    -- means the pass was genuinely clean and the budget could come down.
-    log('[counts] done in %dms - %d/%d answered%s | %d re-fire(s), gap %d->%dms', mq.gettime() - t0all,
-        (#peers * #items) - miss, #peers * #items,
-        miss > 0 and string.format(', %d still unknown', miss) or '', refires, FIRE_GAP, gap)
-end
 
 -- ============ Tank XTargets: healers put the RAID's tanks on their XTarget list (E3 XTarget heals) ============
 local HEALER_CLASS = { CLR = true, DRU = true, SHM = true }
@@ -3505,8 +2856,6 @@ function ordered_members()
     return out
 end
 
--- Global, not local: query_all_counts sits ABOVE this line and calls it. A local would not be in
--- scope there and would resolve as a nil global at runtime.
 function member_class(nm)
     local c = burnClass[nm]
     if not c or c == '' then pcall(function() c = (mq.TLO.Spawn('pc =' .. nm).Class.ShortName() or ''):upper() end) end
@@ -3834,7 +3183,7 @@ local function save_settings()
             f:write('rezCotw=' .. (rezCotw and '1' or '0') .. '\n')
             f:write('rezDivine=' .. (rezDivine and '1' or '0') .. '\n')
             f:write('diLadderOff=' .. (DI.ladderOff and '1' or '0') .. '\n')
-            for _, k in ipairs({ 'tribute', 'pots', 'burns', 'rez' }) do
+            for _, k in ipairs({ 'tribute', 'burns', 'rez' }) do
                 f:write('show_' .. k .. '=' .. (showSec[k] and '1' or '0') .. '\n')
             end
             f:write('diAuto=' .. (DI.auto and '1' or '0') .. '\n')
@@ -6300,9 +5649,6 @@ pcall(function()
         driverName = driver
         peer_cmdf(driver, '/at_pong %s', myName)
     end)
-    mq.bind('/at_expecttrade', function(ms)
-        expectTradeUntil = mq.gettime() + (tonumber(ms) or 60000)
-    end)
     mq.bind('/at_close', function()
         atExitWhy = 'told to close by the driver (/at_close)'
         e3_release_all(); running = false
@@ -7436,20 +6782,6 @@ end
             end
         end
     end)
-    -- A worker reporting its own bag counts. Indexes into ITEMS, so nothing here contains a space.
-    mq.bind('/at_counts', function(char, blob)
-        if not char then return end
-        local t = { at = mq.gettime() }
-        for chunk in tostring(blob or ''):gmatch('[^,]+') do
-            local i, n = chunk:match('^(%d+):(%d+)$')
-            if i then
-                local item = ITEMS[tonumber(i)]
-                if item then t[item] = tonumber(n) or 0 end
-            end
-        end
-        countsPush[char:lower()] = t
-    end)
-    mq.bind('/at_countsask', function() countsPushAt = 0 end)
     -- STORED AGAIN as of 1.19.7, but only ever written once per combo by the sender - see
     -- invis_self_check.
     mq.bind('/at_invis', function(char, n, u, any)
@@ -8162,7 +7494,6 @@ pcall(function()
         -- to move on its own.
         nvLast = ''            -- which emblems I carry and whether they are ready
         turboLast, turboCheckAt = nil, 0
-        countsPushLast = ''    -- item counts behind the give-out tab
         -- NOT epLast or pwLast. Those are recast timers rather than report caches - the note above
         -- epLast is explicit that zeroing it removes the gap and refires the placate immediately.
         lastBurnPoll, lastClickPoll = 0, 0   -- poll on the next tick rather than waiting out the 2s
@@ -8384,24 +7715,9 @@ local function bring_up_group(peers)
     return up
 end
 
--- --------------------------------------------------------------------------- Trade gesture: hand
--- exactly `qty` of `item` from OUR bags to `receiver`.
-local giving = false
-
 function clear_cursor()
     if (mq.TLO.Cursor.ID() or 0) ~= 0 then
         mq.cmd('/autoinventory'); mq.delay(400, function() return (mq.TLO.Cursor.ID() or 0) == 0 end)
-    end
-end
-
-local function find_slot(item)
-    local up = item:upper()
-    for b = 1, 10 do
-        local cont = mq.TLO.Me.Inventory('pack' .. b).Container() or 0
-        for s = 1, cont do
-            local nm = mq.TLO.Me.Inventory('pack' .. b).Item(s).Name()
-            if nm and nm:upper() == up then return b, s end
-        end
     end
 end
 
@@ -8418,7 +7734,6 @@ local function toggle_all_bags()
     -- One settle, scaled a little by how many actually went out rather than a flat number.
     if opened > 0 then mq.delay(250 + opened * 20) end
 end
-pcall(function() mq.bind('/at_bags', function() toggle_all_bags() end) end)
 
 -- REFCOUNTED, BECAUSE toggle_all_bags IS A TOGGLE AND NOT AN OPEN.
 COTH_OPEN_BAGS = false
@@ -8433,273 +7748,6 @@ function bags_drop()
     if bagsHeld == 0 then toggle_all_bags() end
 end
 
-local function give_items_to(receiver, bundle)   -- bundle = { {item=, qty=}, ... }; may span MANY trades
-    local todo = {}
-    for _, b in ipairs(bundle) do
-        local q = math.min(math.floor(tonumber(b.qty) or 0), my_count(b.item))
-        if q > 0 then todo[#todo + 1] = { item = b.item, remaining = q } end
-    end
-    if #todo == 0 then return {} end
-    -- Tell the receiver we are coming, so its accept window opens.
-    pcall(function() peer_cmdf(receiver, '/at_expecttrade %d', 60000) end)
-    giving = true
-    local placedMap = {}
-
-    local function grab_and_drop(item, want)
-        clear_cursor()
-        local bag, sl = find_slot(item)
-        if not bag then return 0 end
-        local slotStack = mq.TLO.Me.Inventory('pack' .. bag).Item(sl).Stack() or 1
-        want = math.min(want, slotStack)
-        -- Bags are opened ONCE up front (open_bags), so a plain slot left-click pops the split for a
-        -- partial.
-        mq.cmdf('/itemnotify in pack%d %d leftmouseup', bag, sl)
-        mq.delay(900, function() local o = false
-            pcall(function() o = mq.TLO.Window('QuantityWnd').Open() == true end)
-            return o or (mq.TLO.Cursor.ID() or 0) > 0 end)
-        if want < slotStack and not mq.TLO.Window('QuantityWnd').Open()
-           and (mq.TLO.Cursor.ID() or 0) > 0 and (mq.TLO.Cursor.Stack() or 1) > want then
-            mq.cmd('/autoinventory'); mq.delay(400, function() return (mq.TLO.Cursor.ID() or 0) == 0 end)
-            mq.cmdf('/itemnotify pack%d rightmouseup', bag); mq.delay(300)
-            mq.cmdf('/itemnotify in pack%d %d leftmouseup', bag, sl)
-            mq.delay(900, function() local o = false
-            pcall(function() o = mq.TLO.Window('QuantityWnd').Open() == true end)
-            return o or (mq.TLO.Cursor.ID() or 0) > 0 end)
-        end
-        if mq.TLO.Window('QuantityWnd').Open() then
-            local wantS, setok = tostring(want), false
-            mq.cmdf('/invoke ${Window[QuantityWnd/QTYW_SliderInput].SetText[%d]}', want)
-            local deadline, ticks = mq.gettime() + 1500, 0
-            repeat
-                if (mq.TLO.Window('QuantityWnd/QTYW_SliderInput').Text() or '') == wantS then setok = true; break end
-                mq.delay(40); ticks = ticks + 1
-                if ticks % 8 == 0 then mq.cmdf('/invoke ${Window[QuantityWnd/QTYW_SliderInput].SetText[%d]}', want) end
-            until mq.gettime() > deadline
-            if not setok then mq.cmd('/keypress esc'); return 0 end
-            mq.cmd('/notify QuantityWnd QTYW_Accept_Button leftmouseup')
-            mq.delay(600, function() return (mq.TLO.Cursor.ID() or 0) > 0 end)
-        end
-        if (mq.TLO.Cursor.ID() or 0) == 0 then return 0 end
-        local onCursor = mq.TLO.Cursor.Stack() or 1
-        if onCursor > want then mq.cmd('/autoinventory'); return 0 end
-        mq.cmd('/notify TargetWindow Target_HP leftmouseup')          -- drop into the (open) trade window
-        mq.delay(700, function() return (mq.TLO.Cursor.ID() or 0) == 0 end)
-        if (mq.TLO.Cursor.ID() or 0) > 0 then mq.cmd('/click left target'); mq.delay(700, function() return (mq.TLO.Cursor.ID() or 0) == 0 end) end
-        if (mq.TLO.Cursor.ID() or 0) > 0 then mq.cmd('/autoinventory'); return 0 end
-        return onCursor
-    end
-
-    local ok = pcall(function()
-        local pid = mq.TLO.Spawn(string.format('pc =%s', receiver)).ID() or 0
-        if pid == 0 then log('\\arCannot find %s in zone.\\ax', receiver); return end
-        if (mq.TLO.Spawn('id ' .. pid).Distance() or 999) > 15 then
-            mq.cmdf('/nav id %d', pid)
-            mq.delay(8000, function() return (mq.TLO.Spawn('id ' .. pid).Distance() or 999) <= 15 end)
-            mq.cmd('/nav stop')
-        end
-        mq.cmdf('/target id %d', pid)
-        mq.delay(600, function() return (mq.TLO.Target.ID() or 0) == pid end)
-        if (mq.TLO.Target.ID() or 0) ~= pid then log('\\arCould not target %s.\\ax', receiver); return end
-
-        -- keep opening trades (8 stacks each) until everything is handed or nothing more can be picked up
-        local guard = 0
-        while guard < 40 do
-            guard = guard + 1
-            local anyLeft = false
-            for _, t in ipairs(todo) do if t.remaining > 0 and my_count(t.item) > 0 then anyLeft = true; break end end
-            if not anyLeft then break end
-
-            local slots, movedThisTrade = 0, 0
-            for _, t in ipairs(todo) do
-                while t.remaining > 0 and slots < 8 and my_count(t.item) > 0 do
-                    local moved = grab_and_drop(t.item, t.remaining)
-                    if moved <= 0 then break end
-                    placedMap[t.item] = (placedMap[t.item] or 0) + moved
-                    t.remaining = t.remaining - moved
-                    slots = slots + 1; movedThisTrade = movedThisTrade + moved
-                end
-                if slots >= 8 then break end
-            end
-
-            if movedThisTrade > 0 and mq.TLO.Window('TradeWnd').Open() then
-                mq.delay(300)
-                mq.cmd('/notify TradeWnd TRDW_Trade_Button leftmouseup')
-                mq.delay(8000, function() return not mq.TLO.Window('TradeWnd').Open() end)
-                if mq.TLO.Window('TradeWnd').Open() then mq.cmd('/notify TradeWnd TRDW_Cancel_Button leftmouseup') end
-            else
-                if mq.TLO.Window('TradeWnd').Open() then mq.cmd('/notify TradeWnd TRDW_Cancel_Button leftmouseup') end
-                break   -- couldn't move anything this pass; stop
-            end
-        end
-    end)
-    giving = false
-    if not ok then clear_cursor() end
-    for item, placed in pairs(placedMap) do log('\\agHanded %d %s to %s.\\ax', placed, item, receiver) end
-    return placedMap
-end
-
-
--- single-item convenience (used by the Emerald buy hand-out)
-local function give_item_to(receiver, item, qty)
-    local m = give_items_to(receiver, { { item = item, qty = qty } })
-    return m[item] or 0
-end
-
--- Receiver side: if a trade window is open and we did NOT initiate it, accept it.
-local function accept_incoming()
-    if giving then return end
-    if mq.gettime() > (expectTradeUntil or 0) then return end
-    if mq.TLO.Window('TradeWnd').Open() then
-        mq.delay(300)
-        mq.cmd('/notify TradeWnd TRDW_Trade_Button leftmouseup')
-        mq.delay(2000, function() return not mq.TLO.Window('TradeWnd').Open() end)
-    end
-end
-
--- Set an exact quantity in the QuantityWnd (buy/split), waiting for the field to read it before accept.
-local function accept_qty_window(n)
-    if not mq.TLO.Window('QuantityWnd').Open() then return end
-    if n and n > 0 then
-        mq.cmdf('/invoke ${Window[QuantityWnd/QTYW_SliderInput].SetText[%d]}', n)
-        mq.delay(700, function() return (mq.TLO.Window('QuantityWnd/QTYW_SliderInput').Text() or '') == tostring(n) end)
-    end
-    mq.cmd('/notify QuantityWnd QTYW_Accept_Button leftmouseup')
-    mq.delay(1500, function() return not mq.TLO.Window('QuantityWnd').Open() end)
-end
-
--- Buy up to `qty` of `item` onto US from `vendor`.
-local function buy_from_vendor(vendor, item, qty)
-    qty = math.floor(tonumber(qty) or 0)
-    if qty <= 0 then return 0 end
-    local before = my_count(item)
-    local pid = mq.TLO.Spawn(string.format('npc =%s', vendor)).ID() or 0
-    if pid == 0 then log('\\arVendor %s isn\'t in this zone - can\'t buy %s.\\ax', vendor, item); return 0 end
-    mq.cmdf('/target id %d', pid)
-    mq.delay(700, function() return (mq.TLO.Target.ID() or 0) == pid end)
-    if (mq.TLO.Target.Distance() or 999) > 2 then
-        mq.cmdf('/nav id %d distance=1', pid)
-        mq.delay(10000, function() return (mq.TLO.Target.Distance() or 999) <= 2 or not mq.TLO.Navigation.Active() end)
-        mq.cmd('/nav stop'); mq.cmd('/face fast')
-    end
-    mq.cmd('/invoke ${Merchant.OpenWindow}')
-    mq.delay(3000, function() local o = false
-        pcall(function() o = mq.TLO.Merchant.Open() == true end); return o end)
-    if not mq.TLO.Merchant.Open() then log('\\arCould not open %s\'s merchant window.\\ax', vendor); return 0 end
-    mq.delay(6000, function() local o = false
-        pcall(function() o = mq.TLO.Merchant.ItemsReceived() == true end); return o end)
-
-    mq.TLO.Merchant.SelectItem('=' .. item)()   -- by-name exact select (skips the widget row-walk)
-    mq.delay(1800, function() return (mq.TLO.Merchant.SelectedItem.Name() or ''):upper() == item:upper() end)
-    if (mq.TLO.Merchant.SelectedItem.Name() or ''):upper() ~= item:upper() then
-        log('\\ar%s doesn\'t sell %s (or it couldn\'t be selected).\\ax', vendor, item)
-        mq.cmd('/notify MerchantWnd MW_Done_Button leftmouseup'); return 0
-    end
-
-    local goal, guard = before + qty, 0
-    while my_count(item) < goal and guard < 25 do
-        guard = guard + 1
-        clear_cursor()
-        mq.cmd('/notify MerchantWnd MW_Buy_Button leftmouseup')
-        mq.delay(900, function() local o = false
-            pcall(function() o = mq.TLO.Window('QuantityWnd').Open() == true end)
-            return o or my_count(item) >= goal end)
-        if mq.TLO.Window('QuantityWnd').Open() then
-            accept_qty_window(goal - my_count(item))
-            mq.delay(2500, function() return my_count(item) >= goal end)
-            clear_cursor()
-        else
-            mq.delay(500); clear_cursor()
-        end
-    end
-    mq.cmd('/notify MerchantWnd MW_Done_Button leftmouseup')
-    local got = my_count(item) - before
-    if got > 0 then log('\\agBought %d %s from %s.\\ax', got, item, vendor) end
-    return got
-end
-
--- Completion replies: a peer says /at_done when it finishes a commanded give/collect, so the driver
--- waits for ACTUAL completion (a multi-trade collect can take a while) instead of a fixed guess.
-local doneReplies = {}
-pcall(function() mq.bind('/at_done', function(peer) if peer then doneReplies[peer:lower()] = true end end) end)
-
--- The driver tells a holder to hand items out via these binds.
-pcall(function()
-    mq.bind('/at_give', function(encItem, qtyStr, receiver)
-        if not encItem or not receiver then return end
-        give_item_to(receiver, dec(encItem), tonumber(qtyStr) or 0)
-    end)
-    -- Bundle give: hand a set of items to one receiver (may span trades). list = enc:qty,enc:qty,...
-    mq.bind('/at_give_multi', function(driver, receiver, list)
-        if not driver or not receiver or not list then return end
-        local bundle = {}
-        for pair in list:gmatch('[^,]+') do
-            local e, q = pair:match('^(.-):(%d+)$')
-            if e then bundle[#bundle + 1] = { item = dec(e), qty = tonumber(q) } end
-        end
-        give_items_to(receiver, bundle)
-        peer_cmdf(driver, '/at_done %s', myName)
-    end)
-    -- Collect: hand EVERYTHING of the listed items to the collector (uses my own current counts). list = enc,enc,...
-    mq.bind('/at_collect', function(collector, list)
-        if not collector or not list then return end
-        local bundle = {}
-        for e in list:gmatch('[^,]+') do
-            local it = dec(e); local n = my_count(it)
-            if n > 0 then bundle[#bundle + 1] = { item = it, qty = n } end
-        end
-        give_items_to(collector, bundle)
-        peer_cmdf(collector, '/at_done %s', myName)
-    end)
-end)
-
--- Wait (up to timeoutMs) for a peer to report /at_done. Accepts any trade opened TO us meanwhile, so a
--- collect (peer trading INTO the driver) goes through.
-local function wait_done(peer, timeoutMs)
-    local w = 0
-    while w < (timeoutMs or 60000) do
-        accept_incoming()
-        mq.doevents(); mq.delay(150); w = w + 150
-        if doneReplies[peer:lower()] then return true end
-    end
-    return false
-end
-
--- Hand a bundle from `giver` to `receiver`: locally if we're the giver, else command the giver's toon
--- and wait for its /at_done.
-local function do_give_bundle(giver, receiver, itemsMap)
-    local bundle = {}
-    for item, qty in pairs(itemsMap) do if qty > 0 then bundle[#bundle + 1] = { item = item, qty = qty } end end
-    if #bundle == 0 then return end
-    if giver:lower() == myName:lower() then
-        give_items_to(receiver, bundle)
-    else
-        local parts = {}
-        for _, b in ipairs(bundle) do parts[#parts + 1] = enc(b.item) .. ':' .. b.qty end
-        doneReplies[giver:lower()] = nil
-        peer_cmdf(giver, '/at_give_multi %s %s %s', myName, receiver, table.concat(parts, ','))
-        wait_done(giver, 45000)   -- wait for the peer to actually finish (was a fixed 9s)
-    end
-end
-
--- Pause ('on') or resume ('off') E3 on ourselves AND every listed peer, so E3 can't grab the cursor
--- mid-pickup or reposition a toon during a trade. Peers handle it via /at_e3.
-local function group_e3(mode, peers)
-    -- Named hold rather than a bare /e3p, so finishing a distribution cannot release a placate run that
-    -- is still holding this character's weapons off.
-    if mode == 'on' then e3_hold('distribute') else e3_release('distribute') end
-    for _, p in ipairs(peers or {}) do peer_cmdf(p, '/at_e3 ' .. mode) end
-end
-
--- Toggle all bags on ourselves AND every listed peer. Called once at the start of an op (open) and once
--- at the end (close) - symmetric, so bags return to their original state - instead of per trade.
-local function group_bags(peers)
-    toggle_all_bags()
-    for _, p in ipairs(peers or {}) do peer_cmdf(p, '/at_bags') end
-end
-
--- --------------------------------------------------------------------------- Distribution (driver):
--- for each item with a target, top everyone up to it from the biggest holder.
-local uiStatus  = ''
 local tributeRows = {}   -- { {name=, active=bool, favor=number}, ... } filled by refresh_tribute()
 -- Per-character rez scope.
 chainMode       = {}      -- [nameLower] = 'off' | 'raid'   (absent = group only)
@@ -8770,363 +7818,16 @@ end
 miniCoth        = false   -- show the CoTH Group button in the mini window
 -- GLOBAL, not local: this chunk is at Lua's hard 200-local ceiling and one more would stop it
 -- compiling. One table holds every section toggle rather than a local per setting.
-showSec = { tribute = true, pots = true, burns = true, rez = true, misc = true }   -- section visibility (persisted)
+showSec = { tribute = true, burns = true, rez = true, misc = true }   -- section visibility (persisted)
 local lastTributePoll = 0       -- gettime of last tribute refresh
 local lastZoneID      = -1      -- detect zoning to force a refresh
 local zoneSettleAt    = nil     -- refresh this long after a zone (let DanNet peers resync)
-local shortfalls = {}   -- { "Item: Char short N", ... } from the last run
 running    = true
 local windowOpen = true
 local distributing = false
-local giveRequested = false   -- set by the button; the MAIN LOOP runs give_out (delays can't yield in render)
 local closeAllRequested = false   -- set by the Close-all button; MAIN LOOP broadcasts and exits
 updateLaunchRequested = false     -- set by the update button; MAIN LOOP closes peers and launches patcher
 atExitWhy = nil                   -- set at whichever exit is taken, printed on the way out
-local collectRequested = false   -- set by the Collect-all button; MAIN LOOP runs collect_all
-local showStatus = false          -- toggle: show each toon's count per item (green if >= target, red if <)
-local refreshRequested = false    -- set to re-read the group's counts for the status view
-local statusResize = false        -- widen the window once when status is turned on
--- GLOBAL, NOT LOCAL.
-statusCounts = {}                 -- peerlower -> { item -> count } (cached)
-local statusNames = {}            -- ordered display names for the status columns
-
-
-local function give_out()
-    if distributing then return end
-    distributing = true
-    shortfalls = {}
-    local full = group_members()
-    if #full <= 1 then uiStatus = 'No group members found (are you grouped and on the network?).'; distributing = false; return end
-
-    -- Count EVERYONE first, straight over DanNet - a peer does NOT need to be running AdventureTime
-    -- just to report its counts, so there's no pinging the group here.
-    local peers = {}
-    for _, m in ipairs(full) do if m:lower() ~= myName:lower() then peers[#peers + 1] = m end end
-    uiStatus = "Reading everyone's counts..."
-    query_all_counts(peers, ITEMS)
-    local roster = { myName }
-    for _, p in ipairs(peers) do roster[#roster + 1] = p end
-    local function held(who, item) return (counts[who:lower()] and counts[who:lower()][item]) or 0 end
-    -- True when we never got an answer for this item from this toon. Distinct from "holds none".
-    local function unknown(who, item)
-        local c = counts[who:lower()]
-        return (c and c.__unknown and c.__unknown[item]) and true or false
-    end
-    local giverUp = {}   -- givers we successfully brought up (filled after planning)
-
-    -- PLAN: aggregate every hand-off into giver -> receiver -> {item = qty}. No trades yet, so we can
-    -- then hand each receiver EVERYTHING from a given giver in one trade.
-    local plan = {}   -- giverLower -> { name, rcv = { rcvLower -> { name, items = {item=qty} } } }
-    local function add_give(gName, rName, item, qty)
-        if qty <= 0 or gName:lower() == rName:lower() then return end   -- no self-trades
-        local g = gName:lower()
-        plan[g] = plan[g] or { name = gName, rcv = {} }
-        local r = rName:lower()
-        plan[g].rcv[r] = plan[g].rcv[r] or { name = rName, items = {} }
-        plan[g].rcv[r].items[item] = (plan[g].rcv[r].items[item] or 0) + qty
-    end
-    local buyNeed = {}   -- item -> total the driver must buy to cover shortfalls
-
-    -- Casters don't use endurance - skip Frenzied Endurance for them (they receive 0, and if one happens
-    -- to be holding the most, its keep-amount is 0 so it gives the whole stash away).
-    local function class_of(who) return (counts[who:lower()] and counts[who:lower()].__class) or '' end
-    local function eff_target(who, item)
-        local c = class_of(who)
-        local ck = class_key(c)
-        if ck and is_endurance(item) and not WANTS_ENDURANCE[ck] then return 0 end
-        if ck and is_mana(item) and not WANTS_MANA[ck] then return 0 end
-        -- The PLANNER, not just the display. Greying a cell without this would be cosmetic - the give-out
-        -- would still walk rubies out to five characters who cannot use them.
-        if ck and is_ruby(item) and not WANTS_RUBY[ck] then return 0 end
-        return target[item] or 0
-    end
-
-    for _, item in ipairs(ITEMS) do
-        local tgt = target[item] or 0
-        if tgt > 0 then
-            local richest, richestN = roster[1], -1
-            for _, m in ipairs(roster) do
-                if not unknown(m, item) and held(m, item) > richestN then richest, richestN = m, held(m, item) end
-            end
-            local surplus = math.max(0, richestN - eff_target(richest, item))
-            local function cover(member, short)
-                local give = math.min(short, surplus)
-                if give > 0 then add_give(richest, member, item, give); surplus = surplus - give end
-                local remaining = short - give
-                if remaining > 0 then
-                    if VENDOR[item] then
-                        buyNeed[item] = (buyNeed[item] or 0) + remaining
-                        add_give(myName, member, item, remaining)   -- driver hands the bought ones (self skipped)
-                    else
-                        shortfalls[#shortfalls + 1] = string.format('%s: %s short %d', item, member, remaining)
-                        log('  %s short %d (not purchasable)', member, remaining)
-                    end
-                end
-            end
-            for _, m in ipairs(roster) do
-                if m:lower() ~= richest:lower() then
-                    if unknown(m, item) then
-                        -- Refuse to guess. Handing a full target to a toon that may already be carrying
-                        -- one is worse than handing nothing, and it is silent when it goes wrong.
-                        shortfalls[#shortfalls + 1] = string.format('%s: %s count unknown (timed out) - skipped', item, m)
-                        log('  %s count unknown for %s - skipped rather than assuming zero', item, m)
-                    else
-                        cover(m, math.max(0, eff_target(m, item) - held(m, item)))
-                    end
-                end
-            end
-            cover(richest, math.max(0, eff_target(richest, item) - richestN))   -- the holder itself may still be under target
-        end
-    end
-
-    -- Only the toons that actually GIVE need AdventureTime running (to hand items over). Bring up JUST
-    -- those - no pinging the whole group - then pause their E3 and open their bags.
-    local givers = {}
-    for gl, g in pairs(plan) do if gl ~= myName:lower() then givers[#givers + 1] = g.name end end
-    local giverPeers = {}
-    if #givers > 0 then
-        uiStatus = 'Starting AdventureTime on the giver(s)...'
-        local up = bring_up_group(givers)
-        for _, pp in ipairs(up) do giverUp[pp:lower()] = true; giverPeers[#giverPeers + 1] = pp end
-        for _, gn in ipairs(givers) do
-            if not giverUp[gn:lower()] then shortfalls[#shortfalls + 1] = 'Could not start AdventureTime on ' .. gn .. ' - its hand-off is skipped' end
-        end
-    end
-    group_e3('on', giverPeers)   -- pause E3 on the givers so it can't grab the cursor mid-trade
-    group_bags(giverPeers)       -- open the givers' bags ONCE for the whole op (closed at the end)
-
-    -- PROTECTED.
-    local ok, err = pcall(function()
-    -- BUY: the driver buys everything it owes to hand out (purchasable only), once per item.
-    for item, need in pairs(buyNeed) do
-        if need > 0 and VENDOR[item] then
-            uiStatus = string.format('Buying %d %s from %s...', need, item, VENDOR[item])
-            log('buying %d %s from %s', need, item, VENDOR[item])
-            buy_from_vendor(VENDOR[item], item, need)
-        end
-    end
-
-    -- EXECUTE: each giver hands each receiver their WHOLE bundle in one trade.
-    for _, g in pairs(plan) do
-        if g.name:lower() == myName:lower() or giverUp[g.name:lower()] then   -- skip givers we couldn't bring up (noted above)
-            for _, rc in pairs(g.rcv) do
-                local desc = {}
-                for it, q in pairs(rc.items) do desc[#desc + 1] = string.format('%dx %s', q, it) end
-                uiStatus = string.format('%s -> %s (%d item type(s))', g.name, rc.name, #desc)
-                log('%s hands %s: %s', g.name, rc.name, table.concat(desc, ', '))
-                do_give_bundle(g.name, rc.name, rc.items)
-            end
-        end
-    end
-    end)
-
-    group_bags(giverPeers)       -- close the givers' bags back
-    group_e3('off', giverPeers)   -- work done - hand the group back to E3
-    if not ok then
-        log('\\ar[give] the pass errored: %s\\ax', tostring(err))
-        log('\\ayE3 has been handed back to everyone anyway - run /atresume if anything still looks stuck.\\ax')
-    end
-
-    -- Re-read counts so the status board shows the POST-trade result (verify everyone went green).
-    query_all_counts(peers, ITEMS)
-    statusCounts = {}
-    for _, m in ipairs(roster) do statusCounts[m:lower()] = counts[m:lower()] or {} end
-    statusNames = roster
-
-    if #shortfalls == 0 then
-        uiStatus = 'Done - everyone topped up.'
-        log('Give out complete - everyone at target.')
-    else
-        uiStatus = string.format('Done - %d shortfall(s), see list.', #shortfalls)
-        log('Give out complete with %d shortfall(s).', #shortfalls)
-    end
-    distributing = false
-end
-
--- Pull EVERYTHING (all tracked items) from every group member onto the toon running this. Great for
--- consolidating before a fresh Give out.
-local function collect_all()
-    if distributing then return end
-    distributing = true
-    shortfalls = {}
-    local full = group_members()
-    if #full <= 1 then uiStatus = 'No group members found (are you grouped and on the network?).'; distributing = false; return end
-    local peers = {}
-    for _, m in ipairs(full) do if m:lower() ~= myName:lower() then peers[#peers + 1] = m end end
-
-    uiStatus = 'Starting AdventureTime across the group...'
-    local up = bring_up_group(peers)
-    group_e3('on', up)   -- pause E3 so it can't grab the cursor mid-trade
-    group_bags(up)       -- open every giver's bags ONCE for the whole collect
-    log('Collect all: pulling everything onto %s', myName)
-
-    local encList = {}
-    for _, it in ipairs(ITEMS) do encList[#encList + 1] = enc(it) end
-    local listStr = table.concat(encList, ',')
-
-    -- PROTECTED, same reason as give_out: a leaked E3 pause is invisible and permanent.
-    local ok, err = pcall(function()
-    for _, p in ipairs(up) do
-        uiStatus = 'Collecting from ' .. p .. '...'
-        log('collecting from %s', p)
-        doneReplies[p:lower()] = nil
-        peer_cmdf(p, '/at_collect %s %s', myName, listStr)
-        wait_done(p, 120000)   -- a full stash can be several trades; give it room
-    end
-    end)
-
-    group_bags(up)       -- close bags back
-    group_e3('off', up)   -- work done - hand the group back to E3
-    if not ok then
-        log('\\ar[collect] the pass errored: %s\\ax', tostring(err))
-        log('\\ayE3 has been handed back to everyone anyway - run /atresume if anything still looks stuck.\\ax')
-    end
-
-    -- Re-read counts so the board shows the post-collect result.
-    query_all_counts(up, ITEMS)
-    statusCounts = {}
-    local roster = { myName }
-    for _, p in ipairs(up) do roster[#roster + 1] = p end
-    for _, m in ipairs(roster) do statusCounts[m:lower()] = counts[m:lower()] or {} end
-    statusNames = roster
-
-    uiStatus = 'Collect complete - everything is on ' .. myName .. '.'
-    log('Collect complete.')
-    distributing = false
-end
-
--- --------------------------------------------------------------------------- UI
--- ---------------------------------------------------------------------------
-local function display_name(it)
-    -- strip "Draught of ", a leading article, and the trailing tier (the group header carries I/II)
-    local n = it:gsub('^Draught of ', ''):gsub('^the ', '')
-    return (n:gsub(' II?$', ''))
-end
-
--- Colors: I = blue, II = orange, Orb of Shadows = purple, Emerald = green.
-local COL_I    = { 0.45, 0.70, 0.96 }
-local COL_II   = { 0.96, 0.62, 0.28 }
-local COL_ORB  = { 0.74, 0.55, 0.96 }
-local COL_EM   = { 0.50, 0.86, 0.50 }
-local COL_RUBY = { 0.90, 0.35, 0.42 }   -- ruby red
-
--- Grouped item lists (organized by tier).
-local LIST_I, LIST_II = {}, {}
-for _, base in ipairs(DRAUGHTS) do
-    LIST_I[#LIST_I + 1]  = base .. ' I'
-    LIST_II[#LIST_II + 1] = base .. ' II'
-end
-
-local function short_name(n) return (n:sub(1, 7)) end   -- 7: 'Sunetoo' fits, 5 gave 'Sunet'
-
-local function render_group(label, color, items)
-    if label then ImGui.TextColored(color[1], color[2], color[3], 1.0, label) end
-    -- A COUNT, not a flag. pop_state_button pops n colours, and a boolean here short-circuits to a
-    -- no-op - which would leave this table-border push on the stack every frame.
-    local pushed = 0
-    if ImGuiCol and ImGuiCol.TableBorderStrong then
-        local ok = pcall(function()
-            ImGui.PushStyleColor(ImGuiCol.TableBorderStrong, color[1], color[2], color[3], 0.75)
-        end)
-        if ok then pushed = 1 end
-    end
-    local statusOn = #statusNames > 0   -- shown by default once counts are read
-    -- One more column for the group TOTAL. Free: it is a sum of numbers already fetched, so no extra
-    -- query and no extra network - the counts pass is unchanged.
-    local nCols = statusOn and (3 + #statusNames) or 2   -- name + [one per toon] + total + target
-    if ImGui.BeginTable('##grp_' .. (label or items[1]), nCols, (ImGuiTableFlags.BordersOuter or 0) + (ImGuiTableFlags.SizingFixedFit or 0)) then
-        ImGui.TableSetupColumn('##n', ImGuiTableColumnFlags.WidthFixed or 0, 150)
-        if statusOn then
-            for _, nm in ipairs(statusNames) do ImGui.TableSetupColumn(short_name(nm), ImGuiTableColumnFlags.WidthFixed or 0, 56) end
-            ImGui.TableSetupColumn('all', ImGuiTableColumnFlags.WidthFixed or 0, 56)
-        end
-        -- The last column holds the target box.
-        ImGui.TableSetupColumn('##e', ImGuiTableColumnFlags.WidthFixed or 0, 60)
-        if statusOn then ImGui.TableHeadersRow() end
-        for _, it in ipairs(items) do
-            ImGui.TableNextRow()
-            ImGui.TableNextColumn()
-            ImGui.TextColored(color[1], color[2], color[3], 1.0, display_name(it))
-            if VENDOR[it] then ImGui.SameLine(); ImGui.TextDisabled('\xc2\xb7 buy') end
-            if statusOn then
-                local tgt = target[it] or 0
-                for _, nm in ipairs(statusNames) do
-                    ImGui.TableNextColumn()
-                    local sc = statusCounts[nm:lower()]
-                    local c  = (sc and sc.__class) or ''
-                    local n  = (sc and sc[it]) or 0
-                    local ck = class_key(c)
-                    -- '?' not '0'.
-                    if sc and sc.__unknown and sc.__unknown[it] then
-                        ImGui.TextColored(0.95, 0.85, 0.30, 1.0, '?')
-                        if ui_tip_hover() then
-                            pcall(function() ImGui.SetTooltip(nm .. ': count timed out - skipped by Give out') end)
-                        end
-                    elseif ck and ((is_endurance(it) and not WANTS_ENDURANCE[ck])
-                                or (is_mana(it) and not WANTS_MANA[ck])
-                                or (is_ruby(it) and not WANTS_RUBY[ck])) then
-                        ImGui.TextDisabled(tostring(n))   -- holds this many but won't use them (grey = not needed)
-                    elseif n >= tgt then
-                        ui_text(UI_READY, tostring(n))
-                    else
-                        ImGui.TextColored(0.93, 0.42, 0.42, 1.0, tostring(n))
-                    end
-                end
-                -- GROUP TOTAL.
-                local total, missing = 0, 0
-                for _, nm2 in ipairs(statusNames) do
-                    local sc2 = statusCounts[nm2:lower()]
-                    if sc2 and sc2.__unknown and sc2.__unknown[it] then missing = missing + 1
-                    else total = total + ((sc2 and sc2[it]) or 0) end
-                end
-                ImGui.TableNextColumn()
-                -- The group target counts only characters that can actually use the item, so a
-                -- cleric-only reagent does not read as a shortfall against six people's worth.
-                local users = 0
-                for _, nm3 in ipairs(statusNames) do
-                    local ck3 = class_key((statusCounts[nm3:lower()] or {}).__class)
-                    local skip = ck3 and ((is_endurance(it) and not WANTS_ENDURANCE[ck3])
-                                       or (is_mana(it) and not WANTS_MANA[ck3])
-                                       or (is_ruby(it) and not WANTS_RUBY[ck3]))
-                    if not skip then users = users + 1 end
-                end
-                -- WANTED IS PER USER, NOT PER CHARACTER.
-                local wanted = tgt * users
-                if missing > 0 then
-                    -- Incomplete: cannot honestly call it either way, so neither green nor red.
-                    ImGui.TextColored(0.95, 0.85, 0.30, 1.0, string.format('%d+', total))
-                elseif wanted <= 0 then
-                    -- No target set, or nobody in the group uses it. Nothing to be short OF.
-                    ImGui.TextDisabled(tostring(total))
-                elseif total >= wanted then
-                    ui_text(UI_READY, tostring(total))
-                else
-                    ImGui.TextColored(0.93, 0.42, 0.42, 1.0, tostring(total))
-                end
-                if ui_tip_hover() then
-                    pcall(function() ImGui.SetTooltip(string.format(
-                        '%s\n%d across the group%s\n%s',
-                        display_name(it), total,
-                        (missing > 0) and string.format('\n%d toon(s) did not report - the real total is higher', missing) or '',
-                        (users == 0) and 'nobody in the group uses this'
-                          or (tgt <= 0) and 'no target set'
-                          or string.format('need %d (%d each x %d who use it) - %s',
-                                           wanted, tgt, users,
-                                           (total >= wanted) and 'enough' or string.format('short %d', wanted - total))
-                        )) end)
-                end
-            end
-            ImGui.TableNextColumn()
-            ImGui.SetNextItemWidth(-1)
-            local v = ImGui.InputInt('##t_' .. it, target[it] or 0, 0)   -- step 0 -> no +/- buttons
-            v = math.max(0, math.floor(tonumber(v) or 0))
-            if v ~= target[it] then target[it] = v; save_targets() end
-        end
-        ImGui.EndTable()
-    end
-    pop_state_button(pushed)
-    ImGui.Spacing()
-end
 
 local function fmt_favor(n)
     n = tonumber(n) or 0
@@ -14990,7 +13691,7 @@ function prune_one(name)
     end
     drop(burnState); drop(potState); drop(healState); drop(cureState)
     drop(DI.state);  drop(rezReady); drop(tributeState)
-    drop(counts);    drop(nvState)
+    drop(nvState)
     -- COTH.state IS DELIBERATELY NOT DROPPED HERE.
 end
 
@@ -15011,7 +13712,7 @@ function resync_prune_only()
     -- rate limit stops from re-reporting, so anything cleared here can stay cleared.
     return prune(burnState) + prune(potState) + prune(healState) + prune(cureState)
          + prune(DI.state) + prune(rezReady) + prune(tributeState)
-         + prune(counts) + prune(nvState)
+         + prune(nvState)
 end
 
 function resync_group()
@@ -15032,7 +13733,6 @@ function resync_group()
     end
     local dropped = prune(burnState) + prune(potState) + prune(healState) + prune(cureState)
                   + prune(DI.state) + prune(rezReady) + prune(tributeState) + prune(COTH.state)
-                  + prune(counts)
 
     if #peers > 0 then
         -- TIMED. This is where the startup gap lived, and it was blamed on three other things first.
@@ -15775,39 +14475,10 @@ local function render()
         ImGui.SameLine()
         at_draw_update_button('mainupdate')
         -- Counts, Tank XT and its Auto checkbox removed from this row - see the note by the tab bar.
-        if #statusNames == 0 then ImGui.SameLine(); ImGui.TextDisabled('reading counts...') end
         if showSec.tribute then ImGui.Spacing(); draw_tribute_grid() end
 
         ImGui.Spacing()
         if ImGui.BeginTabBar('##at_tabs') then
-            if showSec.pots and ImGui.BeginTabItem('Pots') then
-                ImGui.TextDisabled('How many each group member should have. Give out tops everyone up.')
-                render_group('Draughts I', COL_I, LIST_I)
-                render_group('Draughts II', COL_II, LIST_II)
-                render_group(nil, COL_ORB, { 'Orb of Shadows' })
-                render_group(nil, COL_EM,  { 'Emerald' })
-                -- These call sites are hardcoded rather than driven from ITEMS, so adding a name to
-                -- that list gets it COUNTED but never DRAWN - which is exactly what happened to Ruby.
-                render_group(nil, COL_RUBY, { 'Ruby' })
-                if distributing then
-                    ImGui.TextDisabled('Working...')
-                else
-                    if ImGui.Button('Give out', 100, 0) then giveRequested = true end
-                end
-                ImGui.SameLine()
-                local dis = ui_disable_if(distributing)
-                if ImGui.Button('Collect all', 100, 0) then collectRequested = true end   -- pull everything to this toon
-                ui_enable(dis)
-                if uiStatus ~= '' then ImGui.SameLine(); ImGui.TextDisabled(uiStatus) end
-                if #shortfalls > 0 then
-                    ImGui.Spacing()
-                    ImGui.TextColored(0.90, 0.75, 0.35, 1.0, 'Shortfalls')
-                    ImGui.BeginChild('##at_short', 0, 90, false)   -- BeginChild/EndChild always paired
-                    for _, s in ipairs(shortfalls) do ImGui.TextDisabled(s) end
-                    ImGui.EndChild()
-                end
-                ImGui.EndTabItem()
-            end
             if showSec.burns and ImGui.BeginTabItem('Burns') then
                 local function fbtn(label, w)
                     local active, pushed = (burnFilter == label), 0   -- count, so pop_state_button balances
@@ -16137,7 +14808,6 @@ local function render()
                     if prev ~= showSec[key] then dirty = true end
                 end
                 chk('tribute', 'Tribute panel')
-                chk('pots',    'Pots tab')
                 chk('burns',   'Burns tab')
                 chk('rez',     'Rez tab')
                 -- Was 'Raid chat', which named the MECHANISM of the one setting under it rather than the
@@ -16608,9 +15278,9 @@ pcall(function() mq.bind('/atcpu', function(a)
             end
             return n
         end
-        log('[cpu] tables: burn=%d pot=%d heal=%d cure=%d magic=%d di=%d rez=%d counts=%d',
+        log('[cpu] tables: burn=%d pot=%d heal=%d cure=%d magic=%d di=%d rez=%d',
             deep(burnState), deep(potState), deep(healState), deep(cureState),
-            deep(magicState), count(DI.state), count(rezReady), deep(counts))
+            deep(magicState), count(DI.state), count(rezReady))
         log('[cpu]         coth=%d nv=%d trib=%d phases=%d',
             count(COTH.state), count(nvState),
             count(tributeState), count(AT_CPU.phase))
@@ -17113,22 +15783,6 @@ end
 else
     log('AdventureTime %s ready [%s] (worker - headless; obeying the driver).', VERSION, BUILD_TAG)
 end
--- DRIVER ONLY.
-if SHOW_UI then refreshRequested = true end
--- THE FIRST COUNT WAITS FOR THE PUSHES. Workers launched by this start need a few seconds to load and
--- report; counting straight away fell back to 36 DanNet queries and froze the loop ~4s. Hold until
--- every groupmate has pushed or REFRESH_HOLD_MS passes, whichever comes first.
-REFRESH_HOLD_MS = 12000
-refreshHoldUntil = SHOW_UI and (mq.gettime() + REFRESH_HOLD_MS) or 0
-function counts_all_pushed()
-    for _, m in ipairs(group_members()) do
-        if m:lower() ~= myName:lower() then
-            local pu = countsPush[m:lower()]
-            if not (pu and (mq.gettime() - (pu.at or 0)) < COUNTS_FRESH) then return false end
-        end
-    end
-    return true
-end
 DI.startedAt = mq.gettime()   -- clock the settling window from load, not from the first tick
 
 -- Timed, because this was the multi-second startup gap and it took three attempts to find.
@@ -17610,19 +16264,6 @@ while running do
             pcall(function() mq.cmd('/mqclear') end)
         end
         atphase('invis'); pcall(invis_fire_tick)
-        -- Bag counts, pushed. Change-gated so a stable inventory costs nothing, with a slow keepalive so
-        -- a driver that restarted still gets a picture without asking.
-        if not SHOW_UI and driverName then
-            if (mq.gettime() - (countsPushAt or 0)) > 20000 then
-                atphase('counts_push')
-                local blob = counts_push_blob()
-                if blob ~= countsPushLast or (mq.gettime() - (countsPushAt or 0)) > 120000 then
-                    countsPushLast = blob
-                    pcall(function() peer_cmdf(driverName, '/at_counts %s %s', myName, blob) end)
-                end
-                countsPushAt = mq.gettime()
-            end
-        end
         atphase('e3hold'); pcall(e3_assert_held)
         atphase('pacify'); pcall(pac_dispatch); pcall(pac_rebalance); pcall(pac_autoclear)
         atphase('placate'); pcall(ep_tick)
@@ -17672,17 +16313,6 @@ while running do
             pcall(revive_check)
         end
     end
-    atphase('giveout')
-    if giveRequested and not distributing then
-        giveRequested = false
-        give_out()   -- runs HERE, not in the ImGui render, so its nav/trade/buy delays can yield
-    end
-    if collectRequested and not distributing then
-        collectRequested = false
-        collect_all()
-    end
-    -- Everything from here to counts_query was reporting as 'giveout' - the tribute refresh, the xtank
-    -- maintenance and the roster bookkeeping, none of which is giving anything out.
     atphase('upkeep')
     if SHOW_UI and next(ICON.want) ~= nil then pcall(icon_resolve_tick) end
     if not SHOW_UI and driverName and (mq.gettime() - turboCheckAt) > 30000 then
@@ -17694,25 +16324,6 @@ while running do
         end
     end
     if atGrabOn then at_grab_tick() end
-    if refreshRequested and not distributing and SHOW_UI
-       and (mq.gettime() >= refreshHoldUntil or counts_all_pushed()) then   -- belt and braces: workers never refresh
-        refreshRequested = false
-        distributing = true
-        uiStatus = 'Reading group counts...'
-        local full = group_members()
-        local peers = {}
-        for _, m in ipairs(full) do if m:lower() ~= myName:lower() then peers[#peers + 1] = m end end
-        -- ONE CALL WITH EVERYTHING.
-        atphase('counts_query')
-        query_all_counts(peers, all_items())
-        local roster = { myName }
-        for _, p in ipairs(peers) do roster[#roster + 1] = p end
-        statusCounts = {}
-        for _, nm in ipairs(roster) do statusCounts[nm:lower()] = counts[nm:lower()] or {} end
-        statusNames = roster
-        uiStatus = 'Counts updated.'
-        distributing = false
-    end
     -- THE ZONE READ IS OUT OF THE PACED GATE, WHICH IS WHAT THE NOTE ALWAYS CLAIMED.
     do
         local z = mq.TLO.Zone.ID() or 0
@@ -17757,9 +16368,7 @@ while running do
     if xtankRequested and not distributing then
         xtankRequested = false
         distributing = true
-        uiStatus = 'Setting tank XTargets...'
         trigger_tank_xtargets()
-        uiStatus = 'Tank XTargets set.'
         distributing = false
     end
     if xtankAutoRequested and not distributing then
@@ -18351,7 +16960,6 @@ while running do
         atphase('rez_tick')
         lastRezPoll = mq.gettime(); rez_announce_ready(); rez_autoaccept(); rez_verify_tick(); rez_tick()
     end
-    accept_incoming()
     -- A BURST IS THE THING TO CATCH. Total inbound per minute says how busy it is; the WORST single
     -- doevents says whether a lag spike and a pile of arrivals are the same event.
     NETIN.tick = 0
@@ -18486,16 +17094,7 @@ pcall(function() mq.unbind('/atfleeting') end)
 pcall(function() mq.unbind('/atinferno') end)
 pcall(function() mq.unbind('/atpacify') end)
 pcall(function() mq.unbind('/atuie') end)
-pcall(function() mq.unbind('/at_expecttrade') end)
 pcall(function() mq.unbind('/at_close') end)
-pcall(function() mq.unbind('/at_give') end)
-pcall(function() mq.unbind('/at_give_multi') end)
-pcall(function() mq.unbind('/at_collect') end)
-pcall(function() mq.unbind('/at_done') end)
-pcall(function() mq.unbind('/at_count') end)
-pcall(function() mq.unbind('/at_have') end)
-pcall(function() mq.unbind('/at_count_multi') end)
-pcall(function() mq.unbind('/at_have_multi') end)
 pcall(function() mq.unbind('/at_ping') end)
 pcall(function() mq.unbind('/at_pong') end)
 pcall(function() mq.unbind('/at_burnrefresh') end)
@@ -18561,7 +17160,6 @@ end)
 -- NEVER LEAVE THE ENCHANTER STRIPPED.
 pcall(function() os.remove(at_alive_path()) end)
 pcall(function() ep_restore('script stopping') end)
-pcall(function() mq.unbind('/at_bags') end)
 pcall(function() mq.unbind('/atregear') end)
 pcall(function() mq.unbind('/atslots') end)
 pcall(function() mq.unbind('/atsongs') end)
