@@ -101,7 +101,7 @@ local SHOW_UI = (ARGS[1] ~= 'worker')
 MQCLEAR_EVERY_MS = 3600000   -- workers: /mqclear this often (0 = never); see the main loop
 -- VERSION vs BUILD_TAG.
 VERSION = '1.24'
-local BUILD_TAG = '1.24.5'  -- bump on every change; prints on startup
+local BUILD_TAG = '1.24.6'  -- bump on every change; prints on startup
 
 -- ONE PLACE FOR THE UI COLOURS.
 UI_SECTION = {
@@ -6469,251 +6469,6 @@ pcall(function()
         if #gone > 0 then log('[invis] dropped: %s (+ /makemevis)', table.concat(gone, ', '))
         else log('[invis] no known invis buff to remove - sent /makemevis anyway') end
     end)
-    -- Ports are reported ON REQUEST, not on a heartbeat.
--- ===== PORTS =====
-PORT_CAT = 'transport'
-portBook = {}          -- [char] = { {name=, sub=, lvl=}, ... }
-portScanWanted = false -- I should read my own book on the next tick
-portCastWanted = nil   -- a port somebody asked me to cast; the tick does it, because casting blocks
-portAskedBy = nil      -- who wants my list; answered from the tick for the same reason
-portAsked = false      -- have we asked the group yet this session
-
-function port_scan()
-    local out = {}
-    local bookOk = false
-    pcall(function() bookOk = tostring(mq.TLO.Me.Book(1).Name() or '') ~= '' end)
-    if not bookOk then return nil end
-    -- Stop at the end of the book rather than walking all 720 slots: a spellbook is contiguous, so five
-    -- empty slots in a row is the end. The empties were most of the cost.
-    local misses = 0
-    for i = 1, 720 do
-        local nm = ''
-        pcall(function() nm = tostring(mq.TLO.Me.Book(i).Name() or '') end)
-        if nm == '' or nm == 'NULL' then
-            misses = misses + 1
-            if misses >= 5 then break end
-        else
-            misses = 0
-            local id = 0
-            pcall(function() id = tonumber(mq.TLO.Me.Book(i).ID()) or 0 end)
-            if id > 0 then
-                -- BY ID, not by name: two spells can share a name and Spell[name] resolves to whichever
-                -- the client picks. /atportlist confirmed the ID form reads correctly here.
-                local cat = ''
-                pcall(function() cat = tostring(mq.TLO.Spell(id).Category() or ''):lower() end)
-                if cat == PORT_CAT then
-                    -- TargetType decides how a port is used, and the three cases behave very
-                    -- differently: Self takes only the caster, Group v1/v2 takes everyone in range, and
-                    -- Single is a Translocate that needs somebody targeted or it goes nowhere useful.
-                    local sub, lvl, tt = '', 0, ''
-                    pcall(function() sub = tostring(mq.TLO.Spell(id).Subcategory() or '') end)
-                    pcall(function() lvl = tonumber(mq.TLO.Spell(id).Level()) or 0 end)
-                    pcall(function() tt = tostring(mq.TLO.Spell(id).TargetType() or ''):lower() end)
-                    local kind = 'g'
-                    if tt:find('self', 1, true) then kind = 's'
-                    elseif tt:find('single', 1, true) then kind = 't'
-                    elseif tt:find('group', 1, true) then kind = 'g' end
-                    out[#out + 1] = { name = nm, sub = (sub ~= '') and sub or 'Other', lvl = lvl,
-                                      kind = kind }
-                end
-            end
-        end
-    end
-    table.sort(out, function(a, b)
-        if a.sub ~= b.sub then return a.sub < b.sub end
-        if a.lvl ~= b.lvl then return a.lvl > b.lvl end
-        return a.name < b.name
-    end)
-    return out
-end
-
--- Mem it, wait for it, cast it. E3 is held throughout for the same reason placate holds it: while E3 is
--- running it will re-mem its own spell into the gem we are trying to use.
-function port_cast(spell)
-    if not spell or spell == '' then return end
-    e3_hold('port')
-    local gem = ep_gem_num()
-    local now = ''
-    pcall(function() now = tostring(mq.TLO.Me.Gem(gem).Name() or '') end)
-    if now ~= spell then
-        if e3_is_paused() == false then
-            log('\\ay[port] E3 has not paused yet - not memming into a live gem\\ax')
-            e3_release('port'); return
-        end
-        log('[port] memming %s into gem %d', spell, gem)
-        pcall(function() mq.cmdf('/memspell %d "%s"', gem, spell) end)
-        mq.delay(10000, function() return (mq.TLO.Me.Gem(gem).Name() or '') == spell end)
-        pcall(function() now = tostring(mq.TLO.Me.Gem(gem).Name() or '') end)
-        if now ~= spell then
-            log('\\ar[port] could not mem %s (gem %d reads "%s")\\ax', spell, gem, now)
-            e3_release('port'); return
-        end
-        -- WAIT FOR THE GEM TO HOLD READY, not for a fixed number of milliseconds.
-        mq.delay(EP_MEM_SETTLE)
-        -- SAY WHAT THE READS ACTUALLY RETURN.
-        local steadyFrom, lastSaid = nil, 0
-        local giveUp = mq.gettime() + 8000
-        local hardCap = mq.gettime() + 45000
-        while mq.gettime() < giveUp and mq.gettime() < hardCap do
-            local gt, sr, gn = -1, false, ''
-            pcall(function() gt = tonumber(mq.TLO.Me.GemTimer(gem).TotalSeconds()) or -1 end)
-            pcall(function() sr = tlo_true(mq.TLO.Me.SpellReady(spell)()) end)
-            pcall(function() gn = tostring(mq.TLO.Me.Gem(gem).Name() or '') end)
-            -- Extend for what the gem still says it needs, within the cap.
-            if gt > 0 then
-                local want = mq.gettime() + (gt * 1000) + 1500
-                if want > giveUp then giveUp = math.min(want, hardCap) end
-            end
-            if (mq.gettime() - lastSaid) > 1000 then
-                lastSaid = mq.gettime()
-                log('[port] waiting: GemTimer=%s SpellReady=%s gem%d="%s"', tostring(gt), tostring(sr), gem, gn)
-            end
-            -- BOTH, not either.
-            if gt == 0 and not sr then
-                local want = mq.gettime() + 3000
-                if want > giveUp then giveUp = math.min(want, hardCap) end
-            end
-            if (gt == 0) and sr then
-                steadyFrom = steadyFrom or mq.gettime()
-                if (mq.gettime() - steadyFrom) >= EP_GEM_STEADY then break end
-            else
-                steadyFrom = nil   -- a blip mid-settle: start the clock again
-            end
-            mq.delay(100)
-        end
-        if not steadyFrom then
-            log('\\ay[port] gem %d never reported ready - casting anyway\\ax', gem)
-        end
-    end
-    log('[port] casting %s', spell)
-    at_cast(spell)
-    mq.delay(20000, function() return (tonumber(mq.TLO.Me.Casting.ID()) or 0) == 0 end)
-    e3_release('port')
-end
-
--- Which continent/kind rows are expanded. In memory only: a viewing preference costs nothing to set again.
-portOpen = portOpen or {}
-
-function draw_ports_tab()
-    ImGui.Spacing()
-    -- The scan is queued here, never run here: this is an ImGui callback and the walk belongs on the
-    -- tick. One frame of 'reading books...' is the whole cost of that separation.
-    if not portAsked then
-        portAsked = true
-        portScanWanted = true
-    end
-    if ImGui.SmallButton('Rescan##portrescan') then
-        portBook = {}
-        portScanWanted = true
-    end
-    if ui_tip_hover() then
-        pcall(function() ImGui.SetTooltip('Re-read every book. Only needed after somebody scribes one.') end)
-    end
-    if portScanWanted then ImGui.SameLine(); ImGui.TextDisabled('reading books...') end
-    ImGui.SameLine()
-    ImGui.TextDisabled('Group takes everyone; Single is self and targeted')
-    ImGui.Separator()
-
-    local any = false
-    for _, nm in ipairs(ordered_members()) do
-        local list = portBook[nm]
-        if list and #list > 0 then
-            any = true
-            ImGui.Spacing()
-            ui_text(UI_LABEL, nm)
-
-            -- SPLIT BY WHO IT MOVES, INSIDE EACH CONTINENT.
-            local conts, byCont = {}, {}
-            for _, e in ipairs(list) do
-                local c = e.sub or 'Other'
-                if not byCont[c] then byCont[c] = { g = {}, s = {}, t = {} }; conts[#conts + 1] = c end
-                local b
-                if e.name:lower():find('translocate', 1, true) then b = 't'
-                elseif (e.kind or 'g') == 'g' then b = 'g'
-                else b = 's' end
-                table.insert(byCont[c][b], e)
-            end
-
-            local function row(label, entries, key, r, gg, b)
-                if #entries == 0 then return end
-                local open = portOpen[key]
-                ImGui.SameLine()
-                if ImGui.SmallButton(string.format('%s %s (%d)##%s',
-                                     open and 'v' or '>', label, #entries, key)) then
-                    portOpen[key] = (not open) or nil
-                end
-                if not open then return end
-                ImGui.NewLine()
-                for _, e in ipairs(entries) do
-                    ImGui.TextDisabled('      ')
-                    ImGui.SameLine()
-                    -- Targeted ports stay amber even inside Single: they are the ones that go nowhere
-                    -- useful without somebody targeted, and that is worth flagging on the button itself.
-                    local kd = e.kind or 'g'
-                    if kd == 't' then ImGui.PushStyleColor(ImGuiCol.Text, 0.95, 0.72, 0.35, 1.0)
-                    else              ImGui.PushStyleColor(ImGuiCol.Text, r, gg, b, 1.0) end
-                    local hit = ImGui.SmallButton(string.format('%s##port_%s_%s', e.name, nm, e.name))
-                    ImGui.PopStyleColor()
-                    if hit then
-                        if nm:lower() == myName:lower() then port_cast(e.name)
-                        else pcall(function() peer_cmdf(nm, '/at_portcast %s', e.name) end) end
-                    end
-                    if ui_tip_hover() then
-                        local what = (kd == 's') and 'SELF only - takes just ' .. nm
-                                  or (kd == 't') and 'TARGETED - ' .. nm .. ' must have somebody targeted'
-                                  or 'GROUP - takes everyone in range'
-                        pcall(function() ImGui.SetTooltip(string.format('%s - %s (level %d)\n%s',
-                                                           e.name, e.sub, e.lvl, what)) end)
-                    end
-                end
-                ImGui.NewLine()
-            end
-
-            for _, c in ipairs(conts) do
-                ImGui.TextDisabled('  ' .. c .. ':')
-                row('Group',  byCont[c].g, 'po_' .. nm .. '_' .. c .. '_g', 0.45, 0.82, 0.50)
-                row('Single', byCont[c].s, 'po_' .. nm .. '_' .. c .. '_s', 0.70, 0.70, 0.70)
-                row('Trans',  byCont[c].t, 'po_' .. nm .. '_' .. c .. '_t', 0.95, 0.72, 0.35)
-                ImGui.NewLine()
-            end
-            ImGui.Separator()
-        end
-    end
-    if not any then
-        ImGui.TextDisabled('no ports yet - nobody has reported a Transport spell')
-    end
-    -- BALANCE THE TAB. BeginTabItem returning true opens a scope that must be closed; leaving it out
-    -- takes the whole script down the moment the tab is clicked.
-    ImGui.EndTabItem()
-end
-
--- ===== PORT PROBE =====
-    -- Deliberately the smallest possible version.
-    mq.bind('/at_ports?', function(who) portAskedBy = who or driverName end)
-    mq.bind('/at_portsclr', function(char) if char then portBook[char] = {} end end)
-    -- VARARGS AND REJOIN.
-    mq.bind('/at_ports!', function(char, ...)
-        if not char then return end
-        local blob = table.concat({ ... }, ' ')
-        -- APPEND. The list arrives in several small messages now, so this adds to what is already there
-        -- rather than replacing it - /at_portsclr resets before the first one.
-        local out = portBook[char] or {}
-        for chunk in tostring(blob or ''):gmatch('[^,][^,]*') do
-            -- The kind is optional so a peer on an older build still parses: it just shows as group.
-            local nm, sub, lvl, kd = chunk:match('^(.-)|(.-)|(%d+)|(%a)$')
-            if not nm then nm, sub, lvl = chunk:match('^(.-)|(.-)|(%d+)$') end
-            if nm then
-                out[#out + 1] = { name = nm, sub = sub, lvl = tonumber(lvl) or 0, kind = kd or 'g' }
-            end
-        end
-        portBook[char] = out
-    end)
-    -- The spell name has spaces, so it arrives as several arguments and has to be rejoined.
-    mq.bind('/at_portcast', function(...) portCastWanted = table.concat({ ... }, ' ') end)
-    mq.bind('/atportlist', function(n)
-        portProbeWant = math.max(1, math.min(720, tonumber(n) or 30))
-        log('[portprobe] queued - will read the first %d book slot(s) on the next tick', portProbeWant)
-    end)
     -- TWO SHAPES.
     mq.bind('/at_invisprep', function() invisPrepWanted = true end)
     -- BARE /makemevis, on demand, with none of the prep around it - no pause, no stopcast, and no
@@ -7771,7 +7526,6 @@ miniDI          = false   -- show the tank save line + DI staff cooldowns in the
 miniPots        = false   -- show the group draught buttons in the mini window
 miniClicks      = false   -- show the per-class MGB/group click buttons in the mini window
 miniCombos      = false   -- show the combo buttons in the mini window
-portProbeWant = nil      -- slots to probe on the next tick; set by /atportlist
 miniInvisRows   = false   -- show the per-character Invis/ITU pick rows
 raidFolded      = false   -- raid roster collapsed to just its header line
 miniInvisCombo  = false   -- show the one-press Invis combo button
@@ -12988,7 +12742,6 @@ AT_COMMANDS = {
 
     { group = 'Gear and buffs' },
     { cmd = '/atregear',        desc = 're-equip after a placate strip' },
-    { cmd = '/atportlist',      desc = 'list the ports I can cast' },
 
     { group = 'Diagnostics' },
     { cmd = '/atburnpoll',      desc = 're-read my burn INI and report everything again' },
@@ -14502,9 +14255,6 @@ local function render()
             end
             if showSec.rez and ImGui.BeginTabItem('Rez') then
                 draw_rez_tab()
-            end
-            if ImGui.BeginTabItem('Ports') then
-                draw_ports_tab()
             end
             if ImGui.BeginTabItem('Commands') then
                 draw_commands_tab()
@@ -16147,111 +15897,6 @@ while running do
             atMuteRetryAt = mq.gettime() + 5000
             pcall(mute_relay_echo)
         end
-        -- The port probe. On the tick, staged, and every stage logged so the file names the read that
-        -- kills the client rather than leaving us to guess a fourth time.
-        if portProbeWant then
-            local want = portProbeWant
-            portProbeWant = nil
-            atphase('port_probe')
-            log('[portprobe] START - %d slot(s). Each step logs before it reads.', want)
-            local ok, err = pcall(function()
-                log('[portprobe] step 1: Me.Book(1).Name()')
-                local n1 = 'ERR'
-                pcall(function() n1 = tostring(mq.TLO.Me.Book(1).Name() or 'nil') end)
-                log('[portprobe]   -> %s', n1)
-
-                log('[portprobe] step 2: Me.Book(1).ID()')
-                local i1 = -1
-                pcall(function() i1 = tonumber(mq.TLO.Me.Book(1).ID()) or -1 end)
-                log('[portprobe]   -> %d', i1)
-
-                log('[portprobe] step 3: Spell(<id>).Category()  -- reading a spell BY ID')
-                local c1 = 'ERR'
-                if i1 > 0 then pcall(function() c1 = tostring(mq.TLO.Spell(i1).Category() or 'nil') end) end
-                log('[portprobe]   -> %s', c1)
-
-                log('[portprobe] step 4: Spell(<name>).Category() -- reading the same spell BY NAME')
-                local c2 = 'ERR'
-                if n1 ~= 'ERR' and n1 ~= 'nil' then
-                    pcall(function() c2 = tostring(mq.TLO.Spell(n1).Category() or 'nil') end)
-                end
-                log('[portprobe]   -> %s', c2)
-
-                -- Only now the walk, and only as far as asked. No delay: this is a measurement, and a
-                -- yield is one more variable in something that has already misled me three times.
-                log('[portprobe] step 5: walking %d slot(s), name only', want)
-                local seen = 0
-                for i = 1, want do
-                    local nm = ''
-                    pcall(function() nm = tostring(mq.TLO.Me.Book(i).Name() or '') end)
-                    if nm ~= '' and nm ~= 'NULL' then seen = seen + 1 end
-                end
-                log('[portprobe]   -> %d name(s) in the first %d slot(s)', seen, want)
-
-                log('[portprobe] step 6: same walk, reading Category by ID as well')
-                local ports = {}
-                for i = 1, want do
-                    local nm, id = '', 0
-                    pcall(function() nm = tostring(mq.TLO.Me.Book(i).Name() or '') end)
-                    if nm ~= '' and nm ~= 'NULL' then
-                        pcall(function() id = tonumber(mq.TLO.Me.Book(i).ID()) or 0 end)
-                        if id > 0 then
-                            local cat = ''
-                            pcall(function() cat = tostring(mq.TLO.Spell(id).Category() or ''):lower() end)
-                            if cat == 'transport' then
-                                local sub = ''
-                                pcall(function() sub = tostring(mq.TLO.Spell(id).Subcategory() or '?') end)
-                                ports[#ports + 1] = string.format('%s (%s)', nm, sub)
-                            end
-                        end
-                    end
-                end
-                log('[portprobe]   -> %d transport spell(s) found', #ports)
-                for _, s in ipairs(ports) do log('[portprobe]      %s', s) end
-            end)
-            if not ok then log('\\ar[portprobe] THREW: %s\\ax', tostring(err)) end
-            log('[portprobe] DONE - if you are reading this, nothing crashed.')
-        end
-        -- Ports. Both of these read the spellbook, so both belong here rather than where they were asked.
-        if portCastWanted then
-            local sp = portCastWanted
-            portCastWanted = nil
-            atphase('port_cast')
-            pcall(function() port_cast(sp) end)
-        end
-        if portScanWanted then
-            portScanWanted = false
-            atphase('port_scan')
-            pcall(function()
-                portBook[myName] = port_scan() or {}
-                peer_bcast('/at_ports? %s', myName)
-            end)
-        end
-        if portAskedBy then
-            local who = portAskedBy
-            portAskedBy = nil
-            atphase('port_reply')
-            pcall(function()
-                local list = port_scan()
-                if not list or #list == 0 then return end
-                -- SMALL MESSAGES.
-                pcall(function() peer_cmdf(who, '/at_portsclr %s', myName) end)
-                local parts = {}
-                local function flush()
-                    if #parts == 0 then return end
-                    pcall(function() peer_cmdf(who, '/at_ports! %s %s', myName, table.concat(parts, ',,')) end)
-                    parts = {}
-                    -- A beat between messages: bunched relay traffic is what DanNet drops, and this is
-                    -- the same reason the counts pass spaces its queries.
-                    mq.delay(60)
-                end
-                for _, e in ipairs(list) do
-                    parts[#parts + 1] = string.format('%s|%s|%d|%s', e.name, e.sub, e.lvl, e.kind or 'g')
-                    if #parts >= 4 then flush() end
-                end
-                flush()
-            end)
-        end
         if (mq.gettime() - (atAliveAt or 0)) > 5000 then
             atAliveAt = mq.gettime()
             pcall(at_alive_touch)
@@ -17205,12 +16850,7 @@ pcall(function() mq.unbind('/at_diprobe') end)
 pcall(function() mq.unbind('/at_healstate') end)
 pcall(function() mq.unbind('/at_magic') end)
 pcall(function() mq.unbind('/at_invis') end)
-pcall(function() mq.unbind('/atportlist') end)
 pcall(function() mq.unbind('/atinviscast') end)
-pcall(function() mq.unbind('/at_ports?') end)
-pcall(function() mq.unbind('/at_ports!') end)
-pcall(function() mq.unbind('/at_portsclr') end)
-pcall(function() mq.unbind('/at_portcast') end)
 pcall(function() mq.unbind('/at_unvis') end)
 pcall(function() mq.unbind('/atinvisprobe') end)
 pcall(function() mq.unbind('/at_magicprobe') end)
