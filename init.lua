@@ -101,7 +101,7 @@ local SHOW_UI = (ARGS[1] ~= 'worker')
 MQCLEAR_EVERY_MS = 3600000   -- workers: /mqclear this often (0 = never); see the main loop
 -- VERSION vs BUILD_TAG.
 VERSION = '1.24'
-local BUILD_TAG = '1.24.6'  -- bump on every change; prints on startup
+local BUILD_TAG = '1.24.7'  -- bump on every change; prints on startup
 
 -- ONE PLACE FOR THE UI COLOURS.
 UI_SECTION = {
@@ -2238,6 +2238,19 @@ function rez_retire_sweep()
 end
 function rez_retire_clear(id)
     if id then rezCorpseDone[id] = nil else for k in pairs(rezCorpseDone) do rezCorpseDone[k] = nil end end
+end
+-- THE REZ SHOUT ("Rezzing X" / "Rezzed X") ONLY GOES TO /say IN A RAID. It exists so other AdventureTime
+-- groups in earshot hold off the corpse; outside a raid there is nobody to tell, and our own group already
+-- hears it through /at_rezclaim and /at_rezretire. The file log still records it.
+function rez_say(fmt, ...)
+    local msg = string.format(fmt, ...)
+    local raiding = false
+    pcall(function() raiding = (tonumber(mq.TLO.Raid.Members()) or 0) > 0 end)
+    if raiding then
+        pcall(function() mq.cmdf('/say %s', msg) end)
+    else
+        rezlog('[rez] not raiding - kept quiet: %s', msg)
+    end
 end
 -- A CLICKY ON COOLDOWN IS NOT A REZ.
 REZ_BOX_WAIT = 10000
@@ -5192,7 +5205,7 @@ local function rez_tick()
             if castingName:lower() ~= tostring(rezCast.item):lower() then
                 rez_retire(rezCast.id, 'my ' .. (rezCast.kind or 'rez') .. ' landed')
                 peer_bcast('/at_rezretire %d', rezCast.id)
-                pcall(function() mq.cmdf('/say Rezzed %s (corpse %d)', rezCast.name, rezCast.id) end)
+                rez_say('Rezzed %s (corpse %d)', rezCast.name, rezCast.id)
                 rez_verify_arm(rezCast.id, rezCast.name)
                 rezCast = nil
                 return
@@ -5241,7 +5254,7 @@ local function rez_tick()
         if rez_kind_secs(rezCast.kind) ~= 0 then
             rez_retire(rezCast.id, 'my ' .. (rezCast.kind or 'rez') .. ' landed')
             peer_bcast('/at_rezretire %d', rezCast.id)
-            pcall(function() mq.cmdf('/say Rezzed %s (corpse %d)', rezCast.name, rezCast.id) end)
+            rez_say('Rezzed %s (corpse %d)', rezCast.name, rezCast.id)
             rez_verify_arm(rezCast.id, rezCast.name)
             rezCast = nil
             return
@@ -5613,8 +5626,8 @@ local function rez_tick()
     rezlog('[rez] FIRING %s%s [spec "%s%s" %d] (target %s @%dm, reach %d)',
            tostring(sent or 'NOTHING'), queued and ' + queuecast' or '', item, opts, tgtID, tgtName, tgtDist, rez_range())
     -- PART ONE OF THE SHOUT. /say, not /gsay, so other AdventureTime groups in earshot hold off this corpse
-    -- too. The wording is parsed by at_rez_say_cast - change both together.
-    pcall(function() mq.cmdf('/say Rezzing %s (corpse %d)', tgtName, tgtID) end)
+    -- too (raids only - see rez_say). The wording is parsed by at_rez_say_cast - change both together.
+    rez_say('Rezzing %s (corpse %d)', tgtName, tgtID)
     lastRezFire = now
     -- kind is carried so the retry and died-mid-cast paths know which timer proves the cast went off
     rezCast = { id = tgtID, item = item, kind = myClicky, at = now, tries = 1, name = tgtName, far = tgtFar,
