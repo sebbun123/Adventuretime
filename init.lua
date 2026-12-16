@@ -101,7 +101,7 @@ local SHOW_UI = (ARGS[1] ~= 'worker')
 MQCLEAR_EVERY_MS = 3600000   -- workers: /mqclear this often (0 = never); see the main loop
 -- VERSION vs BUILD_TAG.
 VERSION = '1.24'
-local BUILD_TAG = '1.24.7'  -- bump on every change; prints on startup
+local BUILD_TAG = '1.24.8'  -- bump on every change; prints on startup
 
 -- ONE PLACE FOR THE UI COLOURS.
 UI_SECTION = {
@@ -3254,7 +3254,6 @@ local function save_settings()
             f:write('uiLocked=' .. (uiLocked and '1' or '0') .. '\n')
             f:write('uiTheme=' .. tostring(uiTheme or 'Midnight') .. '\n')
             f:write('miniRaid=' .. (miniRaid and '1' or '0') .. '\n')
-            f:write('cothSwap=' .. (cothSwap and '1' or '0') .. '\n')
             f:write('perfScale=' .. tostring(perfScale or 1) .. '\n')
             do   -- which pop-out panels are pinned. Numbers only, so an empty list is an empty line.
                 local pl = {}
@@ -3373,7 +3372,6 @@ local function load_settings()
             if k == 'miniMode' then miniMode = (v == '1' or v:lower() == 'true') end
             if k == 'uiLocked' then uiLocked = (v == '1' or v:lower() == 'true') end
             if k == 'miniRaid' then miniRaid = (v == '1' or v:lower() == 'true') end
-            if k == 'cothSwap' then cothSwap = (v == '1' or v:lower() == 'true') end
             if k == 'perfScale' then
                 local n = tonumber(v) or 1
                 perfScale = (n >= 1 and n <= 4) and n or 1
@@ -3551,7 +3549,7 @@ function rez_roster_sync()
     if changed then save_rez_order(); bcast_rez_order() end
 end
 
-at_module('coth')   -- Call of the Hero: the gathers and the charm swap (modules/coth.lua)
+at_module('coth')   -- Call of the Hero: the gathers (modules/coth.lua)
 
 -- Invis alignment test: fires the combo on a timer and records how far apart the two casters landed.
 INVT = { on = false, n = 0, total = 0, bucket = {}, seen = {}, until_ = 0, every = 15000, nextAt = 0,
@@ -5907,26 +5905,9 @@ pcall(function()
         -- THE SAME PER-GATHER RESET THE STARTER DOES.
         if mode == 'on' then
             COTH.saidDone, COTH.saidWait, COTH.saidRank = nil, nil, nil
-            COTH.swapped, COTH.saidWaitSwap, COTH.saidSwapDone = {}, nil, nil
             COTH.mine, COTH.saidScarce = 0, nil
             COTH.skip, COTH.grey = {}, {}
         end
-        -- THE CHARM RIDES THE GATHER, both ends.
-        if mode == 'on' then
-            cothSwapWant = { auto = true }
-        else
-            cothSwapWant = { back = true, auto = true }
-        end
-    end)
-    mq.bind('/at_cothswapset', function(mode)
-        cothSwap = (mode == 'on')
-        save_settings()
-    end)
-    -- Who has finished swapping. Collected by whoever is driving, so it knows when to start summoning.
-    mq.bind('/at_cothswapped', function(who, state)
-        if not who then return end
-        COTH.swapped = COTH.swapped or {}
-        COTH.swapped[who] = state or 'ok'
     end)
     mq.bind('/at_di', function(name, staff, em, dg, save, sname)
         if name then
@@ -14539,28 +14520,6 @@ local function render()
                     end
                 end
                 ImGui.TextDisabled('Auto uses RGMercs if running, otherwise E3.')
-                ui_heading('Call of the Hero')
-                do
-                    -- GROUP WIDE, not per character.
-                    if ui_toggle('##coth_swap', cothSwap) then
-                        cothSwap = not cothSwap
-                        save_settings()
-                        for _, nm in ipairs(group_members()) do
-                            if nm:lower() ~= myName:lower() then
-                                pcall(function()
-                                    peer_cmdf(nm, '/at_cothswapset %s', cothSwap and 'on' or 'off')
-                                end)
-                            end
-                        end
-                    end
-                    ImGui.SameLine(); ImGui.Text('Wear the emblem charm to summon')
-                    if ui_tip_hover() then
-                        pcall(function() ImGui.SetTooltip(
-                            'Spell haste only applies to a clicky that is WORN, so each summoner puts the charm\n'
-                         .. 'holding the emblem on for the gather and takes it off afterwards.\n'
-                         .. 'Off clicks it straight out of the bag, unhasted - slower, but nothing is moved.') end)
-                    end
-                end
                 ui_heading('Sections')
                 ImGui.TextDisabled('Turn off anything you do not use - hidden sections stop rendering.')
                 ImGui.Spacing()
@@ -14933,47 +14892,6 @@ end)
 pcall(function() mq.bind('/atdraw', function()
     uiDrawProbe = true
     log('[draw] probing on the next frame - the mini window needs to be open')
-end) end)
-
-pcall(function() mq.bind('/atcothswap', function(a)
-    local arg = a and tostring(a) or ''
-    if arg:lower() == 'on' or arg:lower() == 'off' then
-        cothSwap = (arg:lower() == 'on')
-        save_settings()
-        -- Group wide: a gather where half the characters swap and half do not is the worst of both, and
-        -- this is a preference about how the group gathers rather than about one character.
-        for _, nm in ipairs(group_members()) do
-            if nm:lower() ~= myName:lower() then
-                pcall(function() peer_cmdf(nm, '/at_cothswapset %s', arg:lower()) end)
-            end
-        end
-        log('[coth] charm swapping %s for the group', cothSwap and 'ON' or 'off')
-        return
-    end
-    if arg:lower() == 'back' then cothSwapWant = { back = true }; return end
-    if arg ~= '' and arg:lower() ~= 'status' and arg:lower() ~= 'find' then
-        cothSwapWant = { name = arg:gsub('_', ' ') }
-        return
-    end
-    local now = ''
-    pcall(function() now = tostring(mq.TLO.Me.Inventory('charm').Name() or '') end)
-    log('[coth] charm slot: %s', (now ~= '') and now or '(empty)')
-    log('[coth] saved original: %s', cothCharmSaved or coth_charm_recovery_read() or '(none)')
-    -- Say what it FOUND, not just what is worn - the whole point is that nobody should have to know
-    -- the charm's name, so the command has to prove it can work it out.
-    local found, wornAlready = coth_find_charm()
-    if found then
-        log('[coth] %s holds the %s%s', found, COTH.ITEM, wornAlready and ' - already worn' or ' - in a bag')
-    else
-        log('\\ay[coth] no item in bags or the charm slot holds the %s\\ax', COTH.ITEM)
-    end
-    if arg:lower() == 'find' then return end
-    -- Bare /atcothswap now DOES the swap when it found something, since there is nothing left to type.
-    if found and not wornAlready then
-        cothSwapWant = { name = found }
-    else
-        log('[coth] /atcothswap  |  /atcothswap <charm_name>  |  /atcothswap find  |  /atcothswap back')
-    end
 end) end)
 
 -- WHAT DOES THE CLIENT THINK THIS CAST TAKES?
@@ -15410,7 +15328,6 @@ pcall(function() mq.bind('/atcothslot', function()
     do
         local c = coth_find_charm()
         if c then f[#f + 1] = 'charmItem=' .. c end
-        f[#f + 1] = 'confirmBoxOpen=' .. tostring(win_open_raw(COTH_BOX))
     end
     log('[coth] %s', table.concat(f, '  '))
     -- And what is worn in the likely destination right now, so the save-and-restore has something real
@@ -16500,7 +16417,6 @@ while running do
             rezlog('[raid] unlocked again (locked=%s)', tostring(raid_is_locked()))
         end
     end)
-    atphase('cothswap'); pcall(coth_swap_tick)
     atphase('cothg'); pcall(function()
         if cothgSetWanted then
             local w = cothgSetWanted; cothgSetWanted = nil

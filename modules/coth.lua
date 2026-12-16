@@ -1,5 +1,5 @@
 -- AdventureTime module: CoTH (1.22.2). Call of the Hero gathers - the group cascade (/atcoth), the solo gather
--- (/atcoth group) and the emblem charm swap. Moved out of init.lua as it was; loaded in place with at_module('coth').
+-- (/atcoth group). The emblem is clicked straight from the bag (no charm swap since 1.24.8). Moved out of init.lua as it was; loaded in place with at_module('coth').
 -- Shares state with init.lua through globals (COTH, COTHG, myName, log, rezlog...).
 local mq = require('mq')
 local ImGui = require('ImGui')
@@ -183,11 +183,7 @@ function coth_set(on, at)
         COTH.skip, COTH.grey, COTHW = {}, {}, nil
         COTH.saidDone, COTH.quietAt, COTH.saidWait = nil, nil, nil
         COTH.saidScarce = nil
-        -- Fresh gather, fresh answers: last run's charm reports say nothing about this one.
-        COTH.swapped, COTH.saidWaitSwap, COTH.saidSwapDone = {}, nil, nil
         COTH.mine = 0
-        -- AND SWAP MY OWN, EXPLICITLY.
-        cothSwapWant = { auto = true }
         pcall(function() peer_bcast('/at_cothgo on') end)
         rezlog('[coth] gather started - anchor point %d,%d,%d',
                COTH.at and COTH.at.x or 0, COTH.at and COTH.at.y or 0, COTH.at and COTH.at.z or 0)
@@ -198,7 +194,7 @@ function coth_set(on, at)
             -- ASK TWICE BEFORE SAYING NO.
             local c = coth_find_charm()
             if c then
-                log('[coth] my emblem is in %s - putting it on before I summon', c)
+                log('[coth] my emblem is in %s - clicking it from there', c)
             else
                 log('\\ay[coth] I have no %s - I cannot summon anybody\\ax', COTH.ITEM)
             end
@@ -209,7 +205,6 @@ function coth_set(on, at)
         COTH.active, COTH.pending, COTH.at, COTHW = false, nil, nil, nil
         COTH.dbg = ''
         pcall(function() peer_bcast('/at_cothgo off') end)
-        cothSwapWant = { back = true, auto = true }   -- same reason: I do not hear my own broadcast
         rezlog('[coth] gather stopped')
     end
 end
@@ -286,9 +281,6 @@ function coth_rank(nm)
     if c == '' then c = (member_class(nm) or ''):upper() end
     return COTH_CLASS_RANK[c] or COTH_RANK_DEFAULT
 end
--- How long the driver will hold the first summon waiting for charms to go on. Generous: the swap is
--- cursor work behind an E3 pause that itself waits up to 2.5s for E3 to actually stop.
-COTH_SWAP_WAIT = 12000
 COTH_LOS_FREE  = 25
 -- How long to keep reporting after deciding the gather is over. Covers the gap where somebody else has
 -- not reached the same conclusion and is still deciding from my last report.
@@ -297,8 +289,6 @@ COTH_GREY_MS   = 8000
 COTH_ASK_MS    = 400
 COTH_SKIP_BUSY = 15000
 COTH_SKIP_FAIL = 4000
--- How many times the charm may be put back in one gather before we stop fighting whatever removes it.
-COTH_RESEAT_MAX = 3
 COTH_SETTLE  = 3000    -- after the cast lands, how long to allow for the client to actually move me
 COTH_GIVE_UP = 25000   -- backstop for a target that never answers at all: crashed, zoned, gone
 -- AND A BACKSTOP FOR THE WHOLE GATHER.
@@ -401,11 +391,7 @@ function coth_cast_step(now)
     -- Only meaningful when a cast bar was seen: without one the wait above was the cast time, not a measure.
     if sawBar then
         COTH.castSecs = took
-        -- READ THE SLOT, NOT OUR OWN BOOKKEEPING.
-        local wornNow = false
-        pcall(function() wornNow = coth_item_has_emblem(mq.TLO.Me.Inventory('charm')) end)
-        rezlog('[coth]   cast finished for %s in %.1fs (emblem %s) - assuming they made it, moving on',
-               nm, took, wornNow and 'WORN' or 'in a bag')
+        rezlog('[coth]   cast finished for %s in %.1fs - assuming they made it, moving on', nm, took)
     else
         rezlog('[coth]   cast finished for %s - assuming they made it, moving on', nm)
     end
@@ -423,8 +409,6 @@ function coth_tick()
         rezlog('\\ay[coth] gather ran %ds without finishing - stopping%s\\ax', COTH_RUN_MAX / 1000,
                (#left > 0) and (' (still out: ' .. table.concat(left, ', ') .. ')') or '')
         COTH.active, COTH.pending = false, nil
-        -- Same restore the clean finish does, so nobody is left wearing the emblem charm.
-        cothSwapWant = { back = true, auto = true }
         if (COTH.at and COTH.at.by or ''):lower() == myName:lower() then
             pcall(function() peer_bcast('/at_cothgo off') end)
         end
@@ -470,31 +454,6 @@ function coth_tick()
     -- A SUMMON IN HAND GOES ON FIRST (1.21.2: in steps, one a tick).
     if coth_cast_step(now) then return end
 
-    -- NOBODY SUMMONS UNTIL EVERYONE HAS SWAPPED.
-    if (COTH.mine or 0) == 0 and (now - (COTH.startedAt or now)) < COTH_SWAP_WAIT then
-        local waiting = {}
-        COTH.swapped = COTH.swapped or {}
-        for _, nm in ipairs(group_members()) do
-            if not COTH.swapped[nm] then waiting[#waiting + 1] = nm end
-        end
-        if #waiting > 0 then
-            COTH.dbg = 'waiting for charms: ' .. table.concat(waiting, ', ')
-            if not COTH.saidWaitSwap then
-                COTH.saidWaitSwap = true
-                rezlog('[coth] holding the first summon until the charms are on (%s)',
-                       table.concat(waiting, ', '))
-            end
-            return
-        end
-        -- SAY WHEN THE HOLD LIFTS, and how long it took.
-        if COTH.saidWaitSwap and not COTH.saidSwapDone then
-            COTH.saidSwapDone = true
-            local el = (now - (COTH.startedAt or now)) / 1000
-            rezlog('[coth] charms are on after %.1fs%s - summoning can start',
-                   el, (el >= (COTH_SWAP_WAIT / 1000) - 0.5) and ' (TIMED OUT, somebody never reported)' or '')
-        end
-    end
-
     -- Am I waiting on somebody? Nothing else happens until that resolves.
     if COTH.pending then
         local p = COTH.pending
@@ -520,8 +479,6 @@ function coth_tick()
             -- HOW LONG IT TOOK, from the moment the gather started.
             local secs = (now - (COTH.startedAt or now)) / 1000
             rezlog('[coth] gather complete in %.1fs - everyone is with the group', secs)
-            -- PUT THE CHARM BACK HERE, because this is where a gather really ends.
-            cothSwapWant = { back = true, auto = true }
             if (COTH.at and COTH.at.by or ''):lower() == myName:lower() then
                 pcall(function()
                     mq.cmdf('/gsay CoTH: Everyone is here. Took %.0f seconds to summon the group.', secs)
@@ -727,13 +684,9 @@ function cothg_set(on)
         rezlog('[cothg] solo gather started - I am the only summoner')
         -- SAY IT OUT LOUD.
         pcall(function() mq.cmd('/gsay CoTH: Gathering the group') end)
-        -- The charm goes on the same way it does for a group gather, through the same code and the same
-        -- recovery file. Off means click it from the bag, exactly as the toggle promises everywhere else.
-        if cothSwap then cothSwapWant = { auto = true } end
     else
         COTHG.active = false
         rezlog('[cothg] solo gather stopped after %d summon(s)', COTHG.done or 0)
-        cothSwapWant = { back = true, auto = true }
     end
 end
 
@@ -762,10 +715,7 @@ function cothg_tick()
         if now < c.untilT and not (c.sawBar and casting <= 0) then return end
         COTHG.cast = nil
         COTHG.done = (COTHG.done or 0) + 1
-        local wornNow = false
-        pcall(function() wornNow = coth_item_has_emblem(mq.TLO.Me.Inventory('charm')) end)
-        rezlog('[cothg]   cast finished for %s in %.1fs (emblem %s)', c.name,
-               (mq.gettime() - c.castFrom) / 1000, wornNow and 'WORN' or 'in a bag')
+        rezlog('[cothg]   cast finished for %s in %.1fs', c.name, (mq.gettime() - c.castFrom) / 1000)
         return
     end
     if (now - (COTHG.startedAt or now)) > COTHG_GIVE_UP then
@@ -774,10 +724,6 @@ function cothg_tick()
         cothg_set(false)
         return
     end
-    -- Nothing starts until the charm is settled. cothSwapWant is cleared by the swap tick, so this is
-    -- simply 'a swap has been asked for and has not run yet'.
-    if cothSwapWant then return end
-
     local far, missing = {}, {}
     for _, m in ipairs(cothg_targets()) do
         if m.id <= 0 then missing[#missing + 1] = m.name
@@ -836,433 +782,4 @@ function cothg_tick()
     -- SAME TWO-PART WATCH AS THE GROUP GATHER: see the cast start, then see it finish (the steps at the top). A bard
     -- gets no bar from the emblem, so the reuse timer starting counts as proof it went out.
     COTHG.cast = { phase = 'start', name = t.name, castFrom = now, untilT = now + 3000 }
-end
-
--- =========================================================================== CHARM SWAP - the emblem charm
--- goes on for a gather and the original comes back after
--- =========================================================================== Spell haste applies to a
--- clicky only when ...
-cothCharmSaved = nil     -- what was in the charm slot before we touched it ('' = empty)
-cothCharmWorn  = nil     -- what WE seated, so a charm that comes back off can be spotted and re-seated
-cothCharmReseat = 0      -- how many times we have had to put it back this gather
-cothSwapWant   = nil     -- set by the bind, drained by the main loop: this does cursor work and delays
-
--- OUR OWN HOLD, NOT THE PLACATE'S.
-cothSwapHeld = false
-function coth_swap_hold()
-    if cothSwapHeld then return end
-    cothSwapHeld = true
-    e3_hold('cothswap')
-end
-function coth_swap_unhold(why)
-    if not cothSwapHeld then return end
-    cothSwapHeld = false
-    e3_release('cothswap')
-    rezlog('[coth] E3 released (%s)', why or 'done')
-end
-
-function coth_charm_recovery_path()
-    local who = ''
-    pcall(function() who = tostring(mq.TLO.Me.Name() or 'unknown') end)
-    return at_read('adventuretime_cothcharm_' .. who .. '.txt')
-end
-
-function coth_charm_recovery_write()
-    local fh = io.open(coth_charm_recovery_path(), 'w')
-    if not fh then return end
-    fh:write('charm=' .. (cothCharmSaved or '') .. '\n')
-    fh:close()
-end
-
-function coth_charm_recovery_clear()
-    pcall(function() os.remove(coth_charm_recovery_path()) end)
-end
-
-function coth_charm_recovery_read()
-    local fh = io.open(coth_charm_recovery_path(), 'r')
-    if not fh then return nil end
-    local v = nil
-    for line in fh:lines() do
-        local k, val = line:match('^(%w+)=(.*)$')
-        if k == 'charm' and val and val ~= '' then v = val end
-    end
-    fh:close()
-    return v
-end
-
--- ONE CLICK SWAPS (1.22.4). The new charm goes onto the cursor; one click on the charm slot puts it on and
--- lifts the old one onto the cursor in the same move; the old one goes into the bag slot the new one just
--- left, which is empty by definition. The slot is never empty along the way, and every step that fails
--- leaves the old charm worn - or, if the slot ever does read empty, puts whatever is on the cursor straight
--- back into it. Short waits that end as soon as the client shows the result, no fixed settles: about a
--- second a swap instead of three.
-COTH_STEP_MS = 900   -- how long one click gets to show its result
-COTH_TRIES   = 3
-
-function coth_worn()
-    local v = ''
-    pcall(function() v = tostring(mq.TLO.Me.Inventory('charm').Name() or '') end)
-    if v == 'NULL' then v = '' end
-    return v
-end
-function coth_cursor()
-    local v = ''
-    pcall(function() v = tostring(mq.TLO.Cursor.Name() or '') end)
-    if v == 'NULL' then v = '' end
-    return v
-end
-function coth_click(spot) pcall(function() mq.cmdf('/itemnotify %s leftmouseup', spot) end) end
-
--- Where an item sits in the bags, as /itemnotify wants it: 'in packN S' inside a bag, 'packN' in a top-level
--- slot. nil when it is not in the bags (worn, in the bank, not carried).
-function coth_bag_spot(name)
-    local pk, s2
-    pcall(function() pk = tonumber(mq.TLO.FindItem('=' .. name).ItemSlot()) end)
-    pcall(function() s2 = tonumber(mq.TLO.FindItem('=' .. name).ItemSlot2()) end)
-    if not pk or pk < 23 or pk > 32 then return nil end
-    if s2 and s2 >= 0 then return string.format('in pack%d %d', pk - 22, s2 + 1) end
-    return string.format('pack%d', pk - 22)
-end
-
--- Whatever is on the cursor into `spot`, else into any free bag slot. true when the cursor is clear.
-function coth_put_down(spot)
-    if coth_cursor() == '' then return true end
-    local held = coth_cursor()
-    for n = 1, COTH_TRIES do
-        coth_click(spot)
-        mq.delay(COTH_STEP_MS, function() return coth_cursor() == '' end)
-        if coth_cursor() == '' then return true end
-        if coth_cursor() ~= held then break end   -- the spot was not empty and handed something back
-        rezlog('[coth]   %s did not go into %s, retry %d', held, spot, n)
-    end
-    rezlog('\\ay[coth]   %s - into any free bag slot instead\\ax', coth_cursor())
-    return cursor_stow('coth') == true
-end
-
--- NEVER EMPTY. Called on every way out of a swap that did not finish: an empty slot with a charm on the
--- cursor gets that charm put straight back in.
-function coth_never_empty(old)
-    if coth_worn() ~= '' or old == '' then return end
-    local held = coth_cursor()
-    rezlog('\\ar[coth] the charm slot reads EMPTY - putting %s back on\\ax', (held ~= '') and held or old)
-    if held == '' then
-        local spot = coth_bag_spot(old)
-        if not spot then rezlog('\\ar[coth] %s is not in the bags either\\ax', old); return end
-        coth_click(spot)
-        mq.delay(COTH_STEP_MS, function() return coth_cursor() ~= '' end)
-    end
-    coth_click('charm')
-    mq.delay(COTH_STEP_MS, function() return coth_worn() ~= '' end)
-    rezlog('[coth] charm slot now holds "%s"', coth_worn())
-    if coth_cursor() ~= '' then cursor_stow('coth') end
-end
-
--- Put `want` into the charm slot. true once it reads back as worn.
-function coth_swap_in(want)
-    local old = coth_worn()
-    if old == want then return true end
-    if coth_cursor() ~= '' then cursor_stow('coth') end
-    if coth_cursor() ~= '' then
-        rezlog('\\ar[coth] the cursor holds %s and will not clear - not swapping\\ax', coth_cursor())
-        return false
-    end
-    if win_open_raw(COTH_BOX) then
-        rezlog('\\ay[coth] a confirmation box is open - not swapping into it\\ax')
-        return false
-    end
-    local spot = coth_bag_spot(want)
-    if not spot then
-        rezlog('\\ar[coth] %s is not in the bags - not swapping\\ax', want)
-        return false
-    end
-    -- 1. The new charm onto the cursor. Nothing worn has changed yet.
-    for n = 1, COTH_TRIES do
-        -- By slot first; by name on a retry, the way the old swap always picked it up.
-        coth_click((n == 1) and spot or ('"' .. want .. '"'))
-        mq.delay(COTH_STEP_MS, function() return coth_cursor() == want end)
-        if coth_cursor() == want then break end
-        if coth_cursor() ~= '' then cursor_stow('coth') end
-        rezlog('[coth]   %s did not come up from %s, retry %d', want, spot, n)
-        spot = coth_bag_spot(want) or spot
-    end
-    if coth_cursor() ~= want then
-        rezlog('\\ar[coth] %s never reached the cursor - %s stays on\\ax', want, (old ~= '') and old or '(empty slot)')
-        if coth_cursor() ~= '' then cursor_stow('coth') end
-        return false
-    end
-    -- 2. One click: the new charm on, the old one up onto the cursor.
-    for n = 1, COTH_TRIES do
-        coth_click('charm')
-        mq.delay(COTH_STEP_MS, function() return coth_worn() == want end)
-        if coth_worn() == want then break end
-        if win_open_raw(COTH_BOX) then
-            local _, txt = coth_attune_box()
-            rezlog('\\ar[coth] %s put up a confirmation box: "%s"\\ax', want, tostring(txt):sub(1, 90))
-            rezlog('\\ay[coth] equip it by hand once and answer the box - keeping %s on\\ax', (old ~= '') and old or '(empty slot)')
-            coth_dismiss_box()
-            break
-        end
-        if coth_worn() ~= old or coth_cursor() ~= want then break end   -- something else moved: stop clicking
-        rezlog('[coth]   %s did not go on, retry %d', want, n)
-    end
-    if coth_worn() ~= want then
-        rezlog('\\ar[coth] %s would not go on - the slot reads "%s"\\ax', want, coth_worn())
-        coth_never_empty(old)
-        if coth_cursor() ~= '' then coth_put_down(spot) end
-        return false
-    end
-    -- 3. The old charm, now on the cursor, into the slot the new one just left. The lift can trail the
-    -- seat by a moment, so wait for it rather than reading an empty cursor too early.
-    if old ~= '' then
-        mq.delay(COTH_STEP_MS, function() return coth_cursor() ~= '' end)
-        if coth_cursor() == '' then
-            rezlog('\\ay[coth]   %s never showed on the cursor after the swap\\ax', old)
-        elseif not coth_put_down(spot) then
-            rezlog('\\ar[coth] %s is still on the cursor - %s is worn; put it away by hand\\ax', coth_cursor(), want)
-        end
-    end
-    -- 4. Read it back once more after the client has caught up.
-    mq.delay(250)
-    if coth_worn() ~= want then
-        rezlog('\\ar[coth] charm reads "%s" after the swap, wanted %s\\ax', coth_worn(), want)
-        coth_never_empty(old)
-        return false
-    end
-    return true
-end
-
--- Only for a slot that was EMPTY before the gather: putting it back means taking the charm off.
-function coth_charm_take_off()
-    local now = coth_worn()
-    if now == '' then return true, '' end
-    if coth_cursor() ~= '' then cursor_stow('coth') end
-    for n = 1, COTH_TRIES do
-        coth_click('charm')
-        mq.delay(COTH_STEP_MS, function() return coth_cursor() == now end)
-        if coth_cursor() == now then
-            if cursor_stow('coth') then
-                rezlog('[coth]   took off %s and stowed it', now)
-                return true, now
-            end
-            rezlog('\\ar[coth] %s will not stow - putting it back on\\ax', now)
-            coth_click('charm')
-            mq.delay(COTH_STEP_MS, function() return coth_worn() == now end)
-            return false, now
-        end
-        rezlog('[coth]   charm pickup did not take, retry %d of %d', n, COTH_TRIES)
-    end
-    return false, now
-end
-
--- IS A CONFIRMATION BOX BLOCKING US?
-COTH_BOX = 'ConfirmationDialogBox'
-
-function coth_attune_box()
-    if not win_open_raw(COTH_BOX) then return false, '' end
-    local txt = ''
-    pcall(function() txt = tostring(mq.TLO.Window(COTH_BOX).Child('CD_TextOutput').Text() or '') end)
-    -- A box we do not recognise is still a box, and still blocks the inventory.
-    return true, txt
-end
-
--- NO, NEVER YES.
-function coth_dismiss_box()
-    for _, b in ipairs({ 'CD_No_Button', 'No_Button', 'CD_Cancel_Button' }) do
-        pcall(function() mq.cmdf('/nomodkey /notify %s %s leftmouseup', COTH_BOX, b) end)
-        mq.delay(120)
-        if not win_open_raw(COTH_BOX) then return true end
-    end
-    return not win_open_raw(COTH_BOX)
-end
-
-function coth_charm_clear_record()
-    cothCharmSaved = nil
-    cothCharmWorn, cothCharmReseat = nil, 0
-    coth_charm_recovery_clear()
-end
-
-function coth_charm_equip_inner(want)
-    local now = coth_worn()
-    if now == want then
-        rezlog('[coth] %s is already worn - nothing to swap', want)
-        return true
-    end
-    if not coth_bag_spot(want) then
-        rezlog('\\ar[coth] cannot find "%s" in the bags - not swapping\\ax', want)
-        return false
-    end
-    if win_open_raw(COTH_BOX) then
-        rezlog('\\ay[coth] a confirmation box is open - not starting a swap into it\\ax')
-        return false
-    end
-    -- E3 PAUSED FOR THE SWAP: a live E3 grabs the cursor and re-equips underneath us.
-    coth_swap_hold()
-    -- THE RECORD GOES TO DISK FIRST, so a crash mid-swap still knows what belongs in the slot.
-    cothCharmSaved = now
-    cothCharmWorn, cothCharmReseat = want, 0
-    coth_charm_recovery_write()
-    rezlog('[coth] charm slot holds "%s" - swapping in %s', (now ~= '') and now or '(empty)', want)
-    local t0 = mq.gettime()
-    if coth_swap_in(want) then
-        rezlog('[coth] charm swap done - %s is worn (%dms)', want, mq.gettime() - t0)
-        return true
-    end
-    if coth_worn() == now then
-        -- Nothing changed: the old charm never came off. No record to keep, nothing to put back.
-        coth_charm_clear_record()
-        coth_swap_unhold('coth swap failed')
-        return false
-    end
-    pcall(function() coth_charm_restore('swap aborted') end)
-    return false
-end
-
-function coth_charm_restore_inner(why)
-    local original = cothCharmSaved or coth_charm_recovery_read()
-    if original == nil then
-        coth_swap_unhold(why or 'nothing to restore')
-        return true
-    end
-    if coth_worn() == original then
-        rezlog('[coth] charm already back to "%s" (%s)', original, why or 'restore')
-        coth_charm_clear_record()
-        coth_swap_unhold(why or 'coth swap done')
-        return true
-    end
-    local t0 = mq.gettime()
-    local ok
-    if original == '' then ok = coth_charm_take_off()
-    else ok = coth_swap_in(original) end
-    if ok and coth_worn() == original then
-        rezlog('[coth] charm restored to "%s" (%s, %dms)', (original ~= '') and original or '(empty)',
-               why or 'restore', mq.gettime() - t0)
-        coth_charm_clear_record()
-    else
-        -- KEEP THE RECORD: it is what the backstop and /atcothswap back work from.
-        ok = false
-        rezlog('\\ar[coth] charm reads "%s", wanted "%s" - keeping the record to retry (/atcothswap back)\\ax',
-               (coth_worn() ~= '') and coth_worn() or '(empty)', original)
-    end
-    coth_swap_unhold(why or 'coth swap done')
-    return ok
-end
-
--- ONE HOLD PER CALL, RELEASED WHATEVER HAPPENS.
-function coth_charm_equip(want)
-    if COTH_OPEN_BAGS then bags_hold() end
-    local ran, res = pcall(coth_charm_equip_inner, want)
-    if COTH_OPEN_BAGS then bags_drop() end
-    if not ran then
-        rezlog('\\ar[coth] charm swap errored: %s\\ax', tostring(res))
-        return false
-    end
-    return res
-end
-
-function coth_charm_restore(why)
-    if COTH_OPEN_BAGS then bags_hold() end
-    local ran, res = pcall(coth_charm_restore_inner, why)
-    if COTH_OPEN_BAGS then bags_drop() end
-    if not ran then
-        rezlog('\\ar[coth] charm restore errored: %s\\ax', tostring(res))
-        return false
-    end
-    return res
-end
-
--- Drained from the main loop, not the bind: this does cursor work and second-long delays, and a bind
--- runs inside doevents where blocking is how you hold the whole loop down.
-if cothSwap == nil then cothSwap = true end
-
-COTH_SWAP_MAX = 180000   -- backstop: never stay swapped longer than this, whatever the gather is doing
-
--- TELL THE GROUP, AND TELL MYSELF.
-function coth_report_swap(state)
-    COTH.swapped = COTH.swapped or {}
-    COTH.swapped[myName] = state
-    pcall(function() peer_bcast('/at_cothswapped %s %s', myName, state) end)
-end
-cothSwapAt    = 0
-
--- IT CAME OFF AGAIN.
-function coth_charm_guard()
-    if not cothCharmWorn or cothCharmWorn == '' then return end
-    local now = ''
-    pcall(function() now = tostring(mq.TLO.Me.Inventory('charm').Name() or '') end)
-    if now == cothCharmWorn then return end
-    if (cothCharmReseat or 0) >= COTH_RESEAT_MAX then return end
-    cothCharmReseat = (cothCharmReseat or 0) + 1
-    rezlog('\\ay[coth] %s came back off - slot now holds "%s" - reseating (%d of %d)\\ax',
-           cothCharmWorn, (now ~= '') and now or '(empty)', cothCharmReseat, COTH_RESEAT_MAX)
-    -- Clear the cursor first: whatever displaced the charm may still be on it, and clicking with a full
-    -- cursor swaps the two round instead of fixing anything.
-    cursor_stow('coth')
-    if (mq.TLO.Cursor.ID() or 0) ~= 0 then
-        rezlog('\\ar[coth] cursor will not clear - not reseating into a held item\\ax')
-        return
-    end
-    if coth_swap_in(cothCharmWorn) then
-        rezlog('[coth] %s is back on', cothCharmWorn)
-    elseif cothCharmReseat >= COTH_RESEAT_MAX then
-        rezlog('\\ar[coth] %s has come off %d times this gather - something is re-equipping underneath '
-            .. 'us. Leaving it alone rather than fighting the client.\\ax', cothCharmWorn, cothCharmReseat)
-    end
-end
-
-function coth_swap_tick()
-    coth_charm_guard()
-    -- BACKSTOP FIRST.
-    if cothCharmSaved and cothSwapAt > 0 and (mq.gettime() - cothSwapAt) > COTH_SWAP_MAX then
-        cothSwapAt = 0
-        rezlog('\\ay[coth] swapped for over %ds - putting the charm back\\ax', COTH_SWAP_MAX / 1000)
-        pcall(function() coth_charm_restore('stayed swapped too long') end)
-        return
-    end
-    if not cothSwapWant then return end
-    local w = cothSwapWant
-    cothSwapWant = nil
-
-    if w.back then
-        cothSwapAt = 0
-        coth_charm_restore(w.auto and 'gather finished' or 'asked by hand')
-        return
-    end
-
-    -- The automatic path has no name to work from: find it. A character with no emblem simply has
-    -- nothing to do, which is the honest answer for most of the group and needs no special case.
-    local name = w.name
-    local wornAlready = false
-    if w.auto then
-        name, wornAlready = coth_find_charm()
-    end
-    -- SWITCHED OFF: answer immediately and do nothing. Reporting still matters - a character that is not
-    -- swapping must say so, or the gather waits the full COTH_SWAP_WAIT for an answer never coming.
-    if w.auto and not cothSwap then
-        coth_report_swap('off')
-        return
-    end
-    if w.auto and (not name or wornAlready) then
-        -- Nothing to swap. Report anyway - the driver is counting answers, and a character that cannot
-        -- help still has to say so or the whole gather waits on it.
-        coth_report_swap(name and 'worn' or 'none')
-        return
-    end
-    if not name then
-        rezlog('[coth] no charm holding the %s was found', COTH.ITEM)
-        return
-    end
-    local ok = coth_charm_equip(name)
-    if ok then cothSwapAt = mq.gettime() end
-    if w.auto then coth_report_swap(ok and 'ok' or 'fail') end
-end
-
--- A RECORD LEFT ON DISK means the last run stopped while swapped (a crash, /lua stop mid-gather). Put the
--- charm back on the first pass of the main loop instead of waiting for someone to notice.
-do
-    local left = nil
-    pcall(function() left = coth_charm_recovery_read() end)
-    if left and cothSwapWant == nil then
-        rezlog('[coth] the last run stopped with the charm swapped - putting "%s" back', left)
-        cothSwapWant = { back = true }
-    end
 end
