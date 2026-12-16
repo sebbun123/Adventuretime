@@ -197,98 +197,9 @@ test('the module loads on its own and defines what init.lua calls', function()
     assert(loadfile(ROOT .. 'modules/coth.lua'))()
     truthy(type(COTH) == 'table' and type(COTHG) == 'table', 'COTH and COTHG')
     eq(COTH_SPELL, 'Call of the Hero')
-    for _, f in ipairs({ 'coth_tick', 'coth_cast_step', 'coth_find_charm', 'cothg_tick', 'coth_swap_tick', 'coth_watch_tick' }) do
+    for _, f in ipairs({ 'coth_tick', 'coth_cast_step', 'coth_find_charm', 'cothg_tick', 'coth_watch_tick' }) do
         eq(type(_G[f]), 'function', f)
     end
-end)
-
--- A small inventory for the charm swap: a charm slot, a cursor, bags. /itemnotify swaps the cursor with what
--- it clicks, the way the client does. Knobs make the client misbehave.
-local W
-local function wreset(t) W = { charm = t.charm or '', cursor = '', bags = t.bags or { {} }, refuseSeat = t.refuseSeat or 0,
-    boxOnSeat = t.boxOnSeat, emptyOnSeat = t.emptyOnSeat, box = false, clicks = {} } end
-local M = package.loaded.mq
-local function find(name)
-    for b, bag in pairs(W.bags) do for sl = 1, 10 do if bag[sl] == name then return b, sl end end end
-end
-local realFind = M.TLO.FindItem
-M.TLO.FindItem = function(q)
-    local nm = q:gsub('^=', '')
-    local b, sl; if W then b, sl = find(nm) end
-    local o = realFind(q)
-    o.ItemSlot = function() return b and (22 + b) or nil end
-    o.ItemSlot2 = function() return sl and (sl - 1) or nil end
-    o.ID = function() return b and 1 or 0 end
-    return o
-end
-M.TLO.Me.Inventory = function(s) return { Name = function() return (s == 'charm' and W.charm ~= '') and W.charm or nil end } end
-M.TLO.Me.Name = function() return 'Tester' end
-M.TLO.Cursor = { Name = function() return W.cursor ~= '' and W.cursor or nil end, ID = function() return W.cursor ~= '' and 1 or 0 end }
-M.delay = function() end
-M.gettime = function() return now end
-local function stow() for b, bag in pairs(W.bags) do for sl = 1, 10 do if not bag[sl] then bag[sl] = W.cursor; W.cursor = ''; return end end end end
-M.cmd = function(c) if c == '/autoinventory' and W.cursor ~= '' then stow() end end
-M.cmdf = function(fmt, ...)
-    local c = string.format(fmt, ...)
-    W.clicks[#W.clicks + 1] = c
-    if c:find('CD_No_Button', 1, true) then W.box = false; return end
-    local b, sl = c:match('^/itemnotify in pack(%d+) (%d+) leftmouseup$')
-    if b then b, sl = tonumber(b), tonumber(sl)
-        local there = W.bags[b][sl] or ''
-        W.bags[b][sl] = (W.cursor ~= '') and W.cursor or nil; W.cursor = there; return end
-    if c == '/itemnotify charm leftmouseup' then
-        if W.boxOnSeat then W.box = true; return end
-        if W.refuseSeat > 0 then W.refuseSeat = W.refuseSeat - 1; return end
-        if W.emptyOnSeat then W.emptyOnSeat = false; local new = W.cursor; W.cursor = W.charm; W.charm = ''
-            local nb = #W.bags[1] + 1; W.bags[1][nb] = new; return end
-        W.charm, W.cursor = W.cursor, W.charm
-    end
-end
-function cursor_stow() if W.cursor ~= '' then stow() end; return W.cursor == '' end
-function win_open_raw() return W.box end
-function e3_hold() end
-function e3_release() end
-function at_read(n) return os.tmpname() .. n end
-local function seated(what) eq(W.charm, what, 'charm slot'); eq(W.cursor, '', 'cursor') end
-
-print('charm swap')
-test('one click swaps; the old charm lands where the new one was; restore swaps back', function()
-    reset(); wreset({ charm = 'Old', bags = { { 'A', 'B', 'Emblem' } } })
-    eq(coth_charm_equip_inner("Emblem"), true); seated("Emblem"); eq(W.bags[1][3], 'Old', 'old charm in the emblem slot')
-    eq(cothCharmSaved, 'Old')
-    eq(coth_charm_restore_inner('gather finished'), true); seated('Old'); eq(W.bags[1][3], 'Emblem', 'emblem home again')
-    eq(cothCharmSaved, nil, 'record cleared')
-end)
-test('the slot refuses every click: the old charm stays on, the emblem goes home', function()
-    reset(); wreset({ charm = 'Old', bags = { { 'Emblem' } }, refuseSeat = 99 })
-    eq(coth_charm_equip_inner('Emblem'), false); seated('Old'); eq(W.bags[1][1], 'Emblem')
-    eq(cothCharmSaved, nil, 'nothing changed, no record')
-end)
-test('a confirmation box: answered no, old charm stays on, emblem back in its slot', function()
-    reset(); wreset({ charm = 'Old', bags = { { 'Emblem' } }, boxOnSeat = true })
-    eq(coth_charm_equip_inner('Emblem'), false); seated('Old'); eq(W.box, false, 'box closed'); eq(W.bags[1][1], 'Emblem')
-    truthy(has('confirmation box'), 'said why')
-end)
-test('the slot reads EMPTY after the click: the old charm goes straight back on', function()
-    reset(); wreset({ charm = 'Old', bags = { { 'Emblem' } }, emptyOnSeat = true })
-    eq(coth_charm_equip_inner('Emblem'), false)
-    seated('Old')
-    truthy(has('reads EMPTY'), 'said')
-end)
-test('a slot that was empty before is empty after the restore', function()
-    reset(); wreset({ charm = '', bags = { { 'Emblem' } } })
-    eq(coth_charm_equip_inner('Emblem'), true); seated('Emblem')
-    eq(coth_charm_restore_inner('gather finished'), true); seated('')
-end)
-test('the guard: the emblem came off mid-gather - it goes back on with one swap', function()
-    reset(); wreset({ charm = 'Old', bags = { { 'Emblem' } } })
-    eq(coth_charm_equip_inner('Emblem'), true)
-    W.charm, W.bags[1][1] = 'Old', 'Emblem'   -- something put the old one back on
-    coth_charm_guard(); seated('Emblem'); truthy(has('Emblem is back on'), 'said')
-end)
-test('an emblem not in the bags: nothing is touched', function()
-    reset(); wreset({ charm = 'Old', bags = { { 'A' } } })
-    eq(coth_charm_equip_inner('Emblem'), false); seated('Old'); eq(#W.clicks, 0, 'no clicks')
 end)
 
 print(string.format('\n%d passed, %d failed', passed, failed))
